@@ -1,0 +1,479 @@
+use crate::app::{App, ClipOp, Modal, Pane, PromptKind, SettingsTab};
+use crate::config::{key_event_to_string, KEYBIND_META};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+pub fn handle_key(app: &mut App, ev: KeyEvent) {
+    if let Some(modal) = app.modal.clone() {
+        handle_modal_key(app, modal, ev);
+        return;
+    }
+
+    // Two-key sequences: gg, yy, dd, pp, cw
+    if let Some(first) = app.pending_key.take() {
+        if let KeyCode::Char(c) = ev.code {
+            let seq = format!("{first}{c}");
+            if app.config.key_for("top") == seq {
+                app.cursor = 0;
+                app.request_preview();
+                return;
+            }
+            if app.config.key_for("copy") == seq {
+                let t = app.active_targets();
+                if !t.is_empty() {
+                    app.toast(format!("Yanked {} item(s)", t.len()), false);
+                    app.clipboard = Some((ClipOp::Copy, t));
+                }
+                return;
+            }
+            if app.config.key_for("cut") == seq {
+                let t = app.active_targets();
+                if !t.is_empty() {
+                    app.toast(format!("Cut {} item(s)", t.len()), false);
+                    app.clipboard = Some((ClipOp::Cut, t));
+                }
+                return;
+            }
+            if app.config.key_for("paste") == seq {
+                app.paste_clipboard();
+                return;
+            }
+            if app.config.key_for("rename") == seq {
+                if let Some(e) = app.current_entry().cloned() {
+                    app.modal = Some(Modal::Prompt {
+                        kind: PromptKind::Rename(e.path),
+                        title: "Rename".to_string(),
+                        input: e.name,
+                    });
+                }
+                return;
+            }
+        }
+    }
+
+    if let KeyCode::Char(c) = ev.code {
+        if ev.modifiers == KeyModifiers::NONE && matches!(c, 'g' | 'y' | 'd' | 'p' | 'c') {
+            let has_seq = ["top", "copy", "cut", "paste", "rename"]
+                .iter()
+                .any(|a| app.config.key_for(a).starts_with(c) && app.config.key_for(a).len() == 2);
+            if has_seq {
+                app.pending_key = Some(c);
+                return;
+            }
+        }
+    }
+
+    if ev.code == KeyCode::F(2) || app.config.matches("settings", ev) {
+        app.modal = Some(Modal::Settings {
+            tab: SettingsTab::Appearance,
+            cursor: 0,
+            rebinding: false,
+        });
+        return;
+    }
+    if app.config.matches("help", ev) {
+        app.modal = Some(Modal::Help {
+            query: String::new(),
+            scroll: 0,
+        });
+        return;
+    }
+    if app.config.matches("command_palette", ev) {
+        app.modal = Some(Modal::Prompt {
+            kind: PromptKind::CommandPalette,
+            title: "Command (:settings, :theme nord, :cd /etc, :trash-empty)".to_string(),
+            input: String::new(),
+        });
+        return;
+    }
+    if app.config.matches("quit", ev) {
+        app.should_quit = true;
+        return;
+    }
+    if app.config.matches("move_down", ev) || ev.code == KeyCode::Down {
+        app.move_cursor(1);
+    } else if app.config.matches("move_up", ev) || ev.code == KeyCode::Up {
+        app.move_cursor(-1);
+    } else if app.config.matches("parent_dir", ev) || ev.code == KeyCode::Left {
+        app.go_parent();
+    } else if app.config.matches("enter_dir", ev) || ev.code == KeyCode::Right || ev.code == KeyCode::Enter {
+        app.open_current();
+    } else if app.config.matches("bottom", ev) {
+        if !app.filtered.is_empty() {
+            app.cursor = app.filtered.len() - 1;
+            app.request_preview();
+        }
+    } else if app.config.matches("home", ev) {
+        let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()));
+        app.change_dir(home);
+    } else if app.config.matches("prev_dir", ev) {
+        if let Some(prev) = app.prev_dir.clone() {
+            app.change_dir(prev);
+        }
+    } else if app.config.matches("toggle_select", ev) {
+        app.toggle_current_selection();
+    } else if app.config.matches("visual_mode", ev) {
+        if app.visual_anchor.is_some() {
+            app.visual_anchor = None;
+        } else {
+            app.visual_anchor = Some(app.cursor);
+            app.select_visual_range(app.cursor, app.cursor);
+        }
+    } else if app.config.matches("select_all", ev) {
+        app.select_all();
+    } else if app.config.matches("new_file", ev) {
+        app.modal = Some(Modal::Prompt {
+            kind: PromptKind::NewFile,
+            title: "New File Name".to_string(),
+            input: String::new(),
+        });
+    } else if app.config.matches("new_dir", ev) {
+        app.modal = Some(Modal::Prompt {
+            kind: PromptKind::NewDir,
+            title: "New Directory Name".to_string(),
+            input: String::new(),
+        });
+    } else if app.config.matches("perm_delete", ev) {
+        app.trigger_delete(true);
+    } else if app.config.matches("trash", ev) {
+        app.trigger_delete(!app.config.behavior.use_trash);
+    } else if app.config.matches("filter", ev) {
+        app.modal = Some(Modal::Prompt {
+            kind: PromptKind::Filter,
+            title: "Filter Current Directory".to_string(),
+            input: app.filter_query.clone(),
+        });
+    } else if app.config.matches("fuzzy_find", ev) {
+        app.modal = Some(Modal::Prompt {
+            kind: PromptKind::FuzzySearch,
+            title: "Recursive Fuzzy Search (fd / find)".to_string(),
+            input: String::new(),
+        });
+    } else if app.config.matches("arch_menu", ev) {
+        app.modal = Some(Modal::ArchMenu { cursor: 0 });
+    } else if app.config.matches("toggle_hidden", ev) {
+        app.config.appearance.show_hidden = !app.config.appearance.show_hidden;
+        let _ = app.config.save();
+        app.reload_dir();
+    } else if ev.code == KeyCode::Char('b') && ev.modifiers == KeyModifiers::NONE {
+        app.left_show_bookmarks = !app.left_show_bookmarks;
+    } else if ev.code == KeyCode::Esc {
+        app.selected.clear();
+        app.visual_anchor = None;
+        if !app.filter_query.is_empty() {
+            app.filter_query.clear();
+            app.apply_filter();
+        }
+    }
+}
+
+fn handle_modal_key(app: &mut App, modal: Modal, ev: KeyEvent) {
+    match modal {
+        Modal::ConfirmDelete { paths, permanent } => match ev.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                app.modal = None;
+                app.execute_delete(paths, permanent);
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                app.modal = None;
+            }
+            _ => {}
+        },
+        Modal::Prompt { kind, title, mut input } => match ev.code {
+            KeyCode::Esc => {
+                app.modal = None;
+                if matches!(kind, PromptKind::Filter) {
+                    app.filter_query.clear();
+                    app.apply_filter();
+                }
+            }
+            KeyCode::Enter => {
+                app.modal = None;
+                app.submit_prompt(kind, input);
+            }
+            KeyCode::Backspace => {
+                input.pop();
+                if matches!(kind, PromptKind::Filter) {
+                    app.filter_query = input.clone();
+                    app.apply_filter();
+                }
+                app.modal = Some(Modal::Prompt { kind, title, input });
+            }
+            KeyCode::Char(c) => {
+                input.push(c);
+                if matches!(kind, PromptKind::Filter) {
+                    app.filter_query = input.clone();
+                    app.apply_filter();
+                }
+                app.modal = Some(Modal::Prompt { kind, title, input });
+            }
+            _ => {}
+        },
+        Modal::ArchMenu { mut cursor } => match ev.code {
+            KeyCode::Esc | KeyCode::Char('x') => app.modal = None,
+            KeyCode::Down | KeyCode::Char('j') => {
+                cursor = (cursor + 1) % 12;
+                app.modal = Some(Modal::ArchMenu { cursor });
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                cursor = (cursor + 11) % 12;
+                app.modal = Some(Modal::ArchMenu { cursor });
+            }
+            KeyCode::Enter => app.run_arch_action(cursor),
+            _ => {}
+        },
+        Modal::Settings { mut tab, mut cursor, rebinding } => {
+            if rebinding {
+                if ev.code == KeyCode::Esc {
+                    app.modal = Some(Modal::Settings { tab, cursor, rebinding: false });
+                    return;
+                }
+                let ks = key_event_to_string(ev);
+                if !ks.is_empty() {
+                    if let Some((action, _, _)) = KEYBIND_META.get(cursor) {
+                        app.config.keybindings.insert((*action).to_string(), ks);
+                        let _ = app.config.save();
+                        app.toast(format!("Rebound {action}"), false);
+                    }
+                }
+                app.modal = Some(Modal::Settings { tab, cursor, rebinding: false });
+                return;
+            }
+            let total = App::settings_item_count(tab);
+            match ev.code {
+                KeyCode::Esc | KeyCode::F(2) | KeyCode::Char('q') => app.modal = None,
+                KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                    let i = SettingsTab::ALL.iter().position(|&t| t == tab).unwrap_or(0);
+                    tab = SettingsTab::ALL[(i + 1) % SettingsTab::ALL.len()];
+                    cursor = 0;
+                    app.modal = Some(Modal::Settings { tab, cursor, rebinding: false });
+                }
+                KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+                    let i = SettingsTab::ALL.iter().position(|&t| t == tab).unwrap_or(0);
+                    tab = SettingsTab::ALL[(i + SettingsTab::ALL.len() - 1) % SettingsTab::ALL.len()];
+                    cursor = 0;
+                    app.modal = Some(Modal::Settings { tab, cursor, rebinding: false });
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if total > 0 {
+                        cursor = (cursor + 1) % total;
+                    }
+                    app.modal = Some(Modal::Settings { tab, cursor, rebinding: false });
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if total > 0 {
+                        cursor = (cursor + total - 1) % total;
+                    }
+                    app.modal = Some(Modal::Settings { tab, cursor, rebinding: false });
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => app.activate_settings_item(tab, cursor),
+                _ => {}
+            }
+        }
+        Modal::Help { mut query, mut scroll } => match ev.code {
+            KeyCode::Esc | KeyCode::Char('?') => app.modal = None,
+            KeyCode::Down | KeyCode::Char('j') => {
+                scroll = scroll.saturating_add(1);
+                app.modal = Some(Modal::Help { query, scroll });
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                scroll = scroll.saturating_sub(1);
+                app.modal = Some(Modal::Help { query, scroll });
+            }
+            KeyCode::Backspace => {
+                query.pop();
+                scroll = 0;
+                app.modal = Some(Modal::Help { query, scroll });
+            }
+            KeyCode::Char(c) => {
+                query.push(c);
+                scroll = 0;
+                app.modal = Some(Modal::Help { query, scroll });
+            }
+            _ => {}
+        },
+        Modal::FuzzyResults { query, results, mut cursor } => match ev.code {
+            KeyCode::Esc => app.modal = None,
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !results.is_empty() {
+                    cursor = (cursor + 1).min(results.len() - 1);
+                }
+                app.modal = Some(Modal::FuzzyResults { query, results, cursor });
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                cursor = cursor.saturating_sub(1);
+                app.modal = Some(Modal::FuzzyResults { query, results, cursor });
+            }
+            KeyCode::Enter => {
+                if let Some(target) = results.get(cursor).cloned() {
+                    app.modal = None;
+                    if target.is_dir() {
+                        app.change_dir(target);
+                    } else if let Some(parent) = target.parent().map(PathBuf::from) {
+                        let name = target.file_name().map(|n| n.to_string_lossy().into_owned());
+                        app.change_dir(parent);
+                        if let Some(n) = name {
+                            if let Some(pos) = app.entries.iter().position(|e| e.name == n) {
+                                app.cursor = pos;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        },
+        Modal::ImageViewer { path, dims, dims_px, rows, png, mut zoom, mut slideshow, last_slide } => match ev.code {
+            KeyCode::Esc | KeyCode::Char('q') => app.modal = None,
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('n') | KeyCode::Char(' ') => {
+                app.step_image_viewer(1);
+            }
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('p') => {
+                app.step_image_viewer(-1);
+            }
+            KeyCode::Char('+') | KeyCode::Char('=') => {
+                zoom = (zoom + 1).min(3);
+                app.modal = Some(Modal::ImageViewer { path, dims, dims_px, rows, png, zoom, slideshow, last_slide });
+            }
+            KeyCode::Char('-') => {
+                zoom = zoom.saturating_sub(1).max(1);
+                app.modal = Some(Modal::ImageViewer { path, dims, dims_px, rows, png, zoom, slideshow, last_slide });
+            }
+            KeyCode::Char('s') => {
+                slideshow = !slideshow;
+                app.modal = Some(Modal::ImageViewer {
+                    path,
+                    dims,
+                    dims_px,
+                    rows,
+                    png,
+                    zoom,
+                    slideshow,
+                    last_slide: Instant::now(),
+                });
+            }
+            KeyCode::Char('o') => {
+                let _ = crate::fs_ops::open_image(
+                    &path,
+                    &app.config.media.image_viewer,
+                    app.config.media.slideshow_seconds,
+                    slideshow,
+                );
+            }
+            _ => {}
+        },
+        Modal::VideoPlayer { .. } => match ev.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.close_video();
+                app.modal = None;
+            }
+            KeyCode::Char(' ') => app.video_toggle_pause(),
+            KeyCode::Right | KeyCode::Char('l') => app.video_seek(5.0),
+            KeyCode::Left | KeyCode::Char('h') => app.video_seek(-5.0),
+            KeyCode::Char('m') => app.video_toggle_mute(),
+            KeyCode::Char('r') => app.video_toggle_loop(),
+            _ => {}
+        },
+    }
+}
+
+pub fn handle_mouse(app: &mut App, ev: MouseEvent) {
+    if app.modal.is_some() {
+        if matches!(ev.kind, MouseEventKind::Down(MouseButton::Right)) {
+            app.close_video();
+            app.modal = None;
+        }
+        return;
+    }
+
+    let col = ev.column;
+    let row = ev.row;
+    let hb = app.hitboxes.clone();
+
+    match ev.kind {
+        MouseEventKind::ScrollUp => {
+            if contains(hb.right_area, col, row) {
+                app.preview_scroll = app.preview_scroll.saturating_sub(3);
+            } else {
+                app.move_cursor(-3);
+            }
+        }
+        MouseEventKind::ScrollDown => {
+            if contains(hb.right_area, col, row) {
+                app.preview_scroll = app.preview_scroll.saturating_add(3);
+            } else {
+                app.move_cursor(3);
+            }
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            for (rect, path) in &hb.breadcrumbs {
+                if contains(*rect, col, row) {
+                    app.change_dir(path.clone());
+                    return;
+                }
+            }
+            for (rect, action) in &hb.footer_actions {
+                if contains(*rect, col, row) {
+                    match *action {
+                        "help" => app.modal = Some(Modal::Help { query: String::new(), scroll: 0 }),
+                        "settings" => app.modal = Some(Modal::Settings { tab: SettingsTab::Appearance, cursor: 0, rebinding: false }),
+                        "arch" => app.modal = Some(Modal::ArchMenu { cursor: 0 }),
+                        "bookmarks" => app.left_show_bookmarks = !app.left_show_bookmarks,
+                        "filter" => app.modal = Some(Modal::Prompt {
+                            kind: PromptKind::Filter,
+                            title: "Filter Current Directory".to_string(),
+                            input: app.filter_query.clone(),
+                        }),
+                        "select" => app.toggle_current_selection(),
+                        "quit" => app.should_quit = true,
+                        "hidden" => {
+                            app.config.appearance.show_hidden = !app.config.appearance.show_hidden;
+                            let _ = app.config.save();
+                            app.reload_dir();
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+            }
+            if contains(hb.left_area, col, row) {
+                app.focused = Pane::Left;
+                let rel = row.saturating_sub(hb.left_area.y + 1) as usize;
+                if app.left_show_bookmarks {
+                    if let Some((_, p)) = app.bookmarks.get(rel).cloned() {
+                        app.change_dir(p);
+                    }
+                } else if let Some(e) = app.left_entries.get(rel).cloned() {
+                    if e.is_dir {
+                        app.change_dir(e.path);
+                    }
+                }
+            } else if contains(hb.center_area, col, row) {
+                app.focused = Pane::Center;
+                let rel = row.saturating_sub(hb.center_area.y + 1) as usize;
+                let idx = app.scroll + rel;
+                if idx < app.filtered.len() {
+                    let now = Instant::now();
+                    let is_double = app
+                        .last_click
+                        .map(|(t, i, p)| p == Pane::Center && i == idx && now.duration_since(t) < Duration::from_millis(400))
+                        .unwrap_or(false);
+                    app.cursor = idx;
+                    app.request_preview();
+                    app.last_click = Some((now, idx, Pane::Center));
+                    if is_double {
+                        app.open_current();
+                    }
+                }
+            } else if contains(hb.right_area, col, row) {
+                app.focused = Pane::Right;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn contains(r: Rect, x: u16, y: u16) -> bool {
+    x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
+}
