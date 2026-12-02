@@ -61,6 +61,10 @@ pub fn handle_key(app: &mut App, ev: KeyEvent) {
         app.copy_to_clipboard();
         return;
     }
+    if ev.code == KeyCode::Char('z') && ev.modifiers == KeyModifiers::CONTROL {
+        app.undo_last();
+        return;
+    }
     if ev.code == KeyCode::F(2) || app.config.matches("settings", ev) {
         app.modal = Some(Modal::Settings {
             tab: SettingsTab::Appearance,
@@ -159,7 +163,9 @@ pub fn handle_key(app: &mut App, ev: KeyEvent) {
         let state = if app.config.appearance.show_hidden { "shown" } else { "hidden" };
         app.toast(format!("Hidden files: {state}"), false);
     } else if ev.code == KeyCode::Char('u') && ev.modifiers == KeyModifiers::NONE {
-        app.open_disk_usage(app.cwd.clone(), false);
+        app.open_disk_usage(app.cwd.clone(), true);
+    } else if ev.code == KeyCode::Char('t') && ev.modifiers == KeyModifiers::NONE {
+        app.open_trash_bin();
     } else if ev.code == KeyCode::Char('b') && ev.modifiers == KeyModifiers::NONE {
         app.left_show_bookmarks = !app.left_show_bookmarks;
         let mode = if app.left_show_bookmarks { "Bookmarks" } else { "Tree" };
@@ -224,11 +230,11 @@ fn handle_modal_key(app: &mut App, modal: Modal, ev: KeyEvent) {
         Modal::ArchMenu { mut cursor } => match ev.code {
             KeyCode::Esc | KeyCode::Char('x') => app.modal = None,
             KeyCode::Down | KeyCode::Char('j') => {
-                cursor = (cursor + 1) % 15;
+                cursor = (cursor + 1) % 16;
                 app.modal = Some(Modal::ArchMenu { cursor });
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                cursor = (cursor + 14) % 15;
+                cursor = (cursor + 15) % 16;
                 app.modal = Some(Modal::ArchMenu { cursor });
             }
             KeyCode::Enter => app.run_arch_action(cursor),
@@ -343,6 +349,7 @@ fn handle_modal_key(app: &mut App, modal: Modal, ev: KeyEvent) {
         } => match ev.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('u') => {
                 app.cancel_disk_usage();
+                app.disk_cache.clear();
                 app.modal = None;
             }
             KeyCode::Down | KeyCode::Char('j') => {
@@ -391,9 +398,33 @@ fn handle_modal_key(app: &mut App, modal: Modal, ev: KeyEvent) {
             KeyCode::Char('D') => {
                 if let Some(it) = items.get(cursor).cloned() {
                     app.execute_delete(vec![it.path], !app.config.behavior.use_trash);
-                    app.open_disk_usage(root, true);
                 }
             }
+            _ => {}
+        },
+        Modal::TrashBin { items, mut cursor } => match ev.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('t') => app.modal = None,
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !items.is_empty() && cursor + 1 < items.len() {
+                    cursor += 1;
+                }
+                app.modal = Some(Modal::TrashBin { items, cursor });
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                cursor = cursor.saturating_sub(1);
+                app.modal = Some(Modal::TrashBin { items, cursor });
+            }
+            KeyCode::Enter | KeyCode::Char('r') => {
+                if let Some(it) = items.get(cursor).cloned() {
+                    app.restore_trash_item(it, cursor);
+                }
+            }
+            KeyCode::Char('D') | KeyCode::Delete => {
+                if let Some(it) = items.get(cursor).cloned() {
+                    app.delete_trash_item(it, cursor);
+                }
+            }
+            KeyCode::Char('E') => app.empty_trash_bin(),
             _ => {}
         },
         Modal::ImageViewer { path, dims, dims_px, rows, png, mut zoom, mut slideshow, last_slide } => match ev.code {

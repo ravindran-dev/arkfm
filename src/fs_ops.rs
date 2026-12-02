@@ -257,53 +257,54 @@ pub fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     }
 }
 
-pub fn copy_paths(sources: &[PathBuf], dest_dir: &Path) -> Result<usize, String> {
-    let mut count = 0;
+pub fn move_exact(src: &Path, dst: &Path) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    if fs::rename(src, dst).is_err() {
+        copy_recursive(src, dst)?;
+        if src.is_dir() {
+            fs::remove_dir_all(src).map_err(|e| e.to_string())?;
+        } else {
+            fs::remove_file(src).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+pub fn copy_paths(sources: &[PathBuf], dest_dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let mut pairs = Vec::new();
     for src in sources {
         let Some(name) = src.file_name() else { continue };
         let dst = unique_dest(dest_dir.join(name));
         copy_recursive(src, &dst)?;
-        count += 1;
+        pairs.push((src.clone(), dst));
     }
-    Ok(count)
+    Ok(pairs)
 }
 
-pub fn move_paths(sources: &[PathBuf], dest_dir: &Path) -> Result<usize, String> {
-    let mut count = 0;
+pub fn move_paths(sources: &[PathBuf], dest_dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let mut pairs = Vec::new();
     for src in sources {
         let Some(name) = src.file_name() else { continue };
-        let dst = dest_dir.join(name);
-        if fs::rename(src, &dst).is_err() {
-            copy_recursive(src, &dst)?;
-            if src.is_dir() {
-                fs::remove_dir_all(src).map_err(|e| e.to_string())?;
-            } else {
-                fs::remove_file(src).map_err(|e| e.to_string())?;
-            }
-        }
-        count += 1;
+        let dst = unique_dest(dest_dir.join(name));
+        move_exact(src, &dst)?;
+        pairs.push((src.clone(), dst));
     }
-    Ok(count)
+    Ok(pairs)
 }
 
-pub fn trash_paths(paths: &[PathBuf]) -> Result<usize, String> {
+pub fn trash_paths(paths: &[PathBuf]) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     if paths.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
-    if Command::new("trash-put").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
-        let st = Command::new("trash-put").args(paths).status().map_err(|e| e.to_string())?;
-        if st.success() {
-            return Ok(paths.len());
-        }
-        return Err("trash-put failed".to_string());
-    }
-    // Fallback: XDG Trash (~/.local/share/Trash)
     let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("HOME unset")?;
     let files_dir = home.join(".local/share/Trash/files");
     let info_dir = home.join(".local/share/Trash/info");
     fs::create_dir_all(&files_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(&info_dir).map_err(|e| e.to_string())?;
     let now = Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+    let mut pairs = Vec::new();
     for p in paths {
         let Some(name) = p.file_name() else { continue };
         let dst = unique_dest(files_dir.join(name));
@@ -311,9 +312,92 @@ pub fn trash_paths(paths: &[PathBuf]) -> Result<usize, String> {
         let info_path = info_dir.join(format!("{trash_name}.trashinfo"));
         let info_body = format!("[Trash Info]\nPath={}\nDeletionDate={now}\n", p.display());
         fs::write(&info_path, info_body).map_err(|e| e.to_string())?;
-        move_paths(std::slice::from_ref(p), &files_dir)?;
+        move_exact(p, &dst)?;
+        pairs.push((p.clone(), dst));
     }
-    Ok(paths.len())
+    Ok(pairs)
+}
+
+#[derive(Debug, Clone)]
+pub struct TrashItem {
+    pub name: String,
+    pub trashed_path: PathBuf,
+    pub orig_path: PathBuf,
+    pub deleted_at: String,
+    pub size: u64,
+    pub is_dir: bool,
+}
+
+pub fn list_trash() -> Vec<TrashItem> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let files_dir = home.join(".local/share/Trash/files");
+    let info_dir = home.join(".local/share/Trash/info");
+    let Ok(rd) = fs::read_dir(&files_dir) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for ent in rd.flatten() {
+        let trashed_path = ent.path();
+        let name = ent.file_name().to_string_lossy().into_owned();
+        let info_path = info_dir.join(format!("{name}.trashinfo"));
+        let mut orig_path = home.join(&name);
+        let mut deleted_at = String::new();
+        if let Ok(info) = fs::read_to_string(&info_path) {
+            for line in info.lines() {
+                if let Some(p) = line.strip_prefix("Path=") {
+                    orig_path = PathBuf::from(p);
+                } else if let Some(d) = line.strip_prefix("DeletionDate=") {
+                    deleted_at = d.replace('T', " ");
+                }
+            }
+        }
+        let meta = fs::symlink_metadata(&trashed_path).ok();
+        let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        items.push(TrashItem {
+            name,
+            trashed_path,
+            orig_path,
+            deleted_at,
+            size,
+            is_dir,
+        });
+    }
+    items.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at).then_with(|| a.name.cmp(&b.name)));
+    items
+}
+
+pub fn delete_from_trash(trashed: &Path) -> Result<(), String> {
+    if trashed.is_dir() {
+        fs::remove_dir_all(trashed).map_err(|e| e.to_string())?;
+    } else if trashed.exists() || fs::symlink_metadata(trashed).is_ok() {
+        fs::remove_file(trashed).map_err(|e| e.to_string())?;
+    }
+    if let (Some(home), Some(name)) = (std::env::var_os("HOME").map(PathBuf::from), trashed.file_name()) {
+        let info_path = home
+            .join(".local/share/Trash/info")
+            .join(format!("{}.trashinfo", name.to_string_lossy()));
+        let _ = fs::remove_file(info_path);
+    }
+    Ok(())
+}
+
+pub fn restore_from_trash(orig: &Path, trashed: &Path) -> Result<(), String> {
+    let target = if orig.exists() {
+        unique_dest(orig.to_path_buf())
+    } else {
+        orig.to_path_buf()
+    };
+    move_exact(trashed, &target)?;
+    if let (Some(home), Some(name)) = (std::env::var_os("HOME").map(PathBuf::from), trashed.file_name()) {
+        let info_path = home
+            .join(".local/share/Trash/info")
+            .join(format!("{}.trashinfo", name.to_string_lossy()));
+        let _ = fs::remove_file(info_path);
+    }
+    Ok(())
 }
 
 pub fn empty_trash() -> Result<String, String> {

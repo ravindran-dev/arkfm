@@ -103,6 +103,10 @@ pub enum Modal {
         cursor: usize,
         scanning: bool,
     },
+    TrashBin {
+        items: Vec<crate::fs_ops::TrashItem>,
+        cursor: usize,
+    },
     ImageViewer {
         path: PathBuf,
         dims: String,
@@ -122,6 +126,14 @@ pub enum Modal {
         muted: bool,
         loop_play: bool,
     },
+}
+
+#[derive(Debug, Clone)]
+pub enum UndoOp {
+    Rename { from: PathBuf, to: PathBuf },
+    Created { paths: Vec<PathBuf> },
+    Moved { pairs: Vec<(PathBuf, PathBuf)> },   // (src, dst)
+    Trashed { pairs: Vec<(PathBuf, PathBuf)> }, // (orig, trashed)
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +172,7 @@ pub enum BgEvent {
         total_size: u64,
         done: bool,
     },
+    PushUndo(UndoOp),
     ToastMsg {
         message: String,
         is_error: bool,
@@ -207,6 +220,7 @@ pub struct App {
     pub disk_info: Option<(u64, u64)>,
     pub modal: Option<Modal>,
     pub toasts: Vec<Toast>,
+    pub undo_stack: Vec<UndoOp>,
     pub pending_key: Option<char>,
     pub should_quit: bool,
     pub pending_external: Option<ExternalCmd>,
@@ -263,6 +277,7 @@ impl App {
             disk_info: None,
             modal: None,
             toasts: Vec::new(),
+            undo_stack: Vec::new(),
             pending_key: None,
             should_quit: false,
             pending_external: None,
@@ -544,7 +559,15 @@ impl App {
                 }
                 self.image_cache.insert(path, (dims_px, png));
             }
-            BgEvent::RefreshNeeded => self.reload_dir(),
+            BgEvent::PushUndo(op) => self.push_undo(op),
+            BgEvent::RefreshNeeded => {
+                self.disk_cache.clear();
+                self.reload_dir();
+                if let Some(Modal::DiskUsage { root, .. }) = &self.modal {
+                    let r = root.clone();
+                    self.open_disk_usage(r, true);
+                }
+            }
         }
     }
 
@@ -897,6 +920,74 @@ impl App {
         }
     }
 
+    pub fn push_undo(&mut self, op: UndoOp) {
+        self.undo_stack.push(op);
+        if self.undo_stack.len() > 30 {
+            self.undo_stack.remove(0);
+        }
+    }
+
+    pub fn undo_last(&mut self) {
+        let Some(op) = self.undo_stack.pop() else {
+            self.toast("Nothing to undo", false);
+            return;
+        };
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res: Result<String, String> = match op {
+                UndoOp::Rename { from, to } => fs_ops::move_exact(&from, &to).map(|_| {
+                    let name = to.file_name().unwrap_or_default().to_string_lossy();
+                    format!("Undid rename -> \"{name}\"")
+                }),
+                UndoOp::Created { paths } => {
+                    let desc = Self::describe_targets(&paths);
+                    trash_paths(&paths).map(|_| format!("Undid create/copy (trashed {desc})"))
+                }
+                UndoOp::Moved { pairs } => {
+                    let mut last_err = None;
+                    let mut n = 0usize;
+                    for (src, dst) in pairs {
+                        if let Err(e) = fs_ops::move_exact(&dst, &src) {
+                            last_err = Some(e);
+                        } else {
+                            n += 1;
+                        }
+                    }
+                    if let Some(e) = last_err {
+                        Err(e)
+                    } else {
+                        Ok(format!("Undid move ({n} item(s))"))
+                    }
+                }
+                UndoOp::Trashed { pairs } => {
+                    let mut last_err = None;
+                    let mut n = 0usize;
+                    for (orig, trashed) in pairs {
+                        if let Err(e) = fs_ops::restore_from_trash(&orig, &trashed) {
+                            last_err = Some(e);
+                        } else {
+                            n += 1;
+                        }
+                    }
+                    if let Some(e) = last_err {
+                        Err(e)
+                    } else {
+                        Ok(format!("Restored {n} item(s) from Trash"))
+                    }
+                }
+            };
+            match res {
+                Ok(msg) => {
+                    let _ = tx.send(BgEvent::ToastMsg { message: msg, is_error: false });
+                    let _ = tx.send(BgEvent::RefreshNeeded);
+                }
+                Err(e) => {
+                    let _ = tx.send(BgEvent::ToastMsg { message: e, is_error: true });
+                }
+            }
+        });
+    }
+
     pub fn paste_clipboard(&mut self) {
         let Some((op, sources)) = self.clipboard.clone() else {
             self.toast("Clipboard is empty", false);
@@ -911,8 +1002,16 @@ impl App {
                 ClipOp::Cut => move_paths(&sources, &dest),
             };
             match res {
-                Ok(_n) => {
+                Ok(pairs) => {
                     let verb = if op == ClipOp::Copy { "Pasted" } else { "Moved" };
+                    let undo = if op == ClipOp::Copy {
+                        UndoOp::Created {
+                            paths: pairs.into_iter().map(|(_, dst)| dst).collect(),
+                        }
+                    } else {
+                        UndoOp::Moved { pairs }
+                    };
+                    let _ = tx.send(BgEvent::PushUndo(undo));
                     let _ = tx.send(BgEvent::ToastMsg {
                         message: format!("{verb} {desc}"),
                         is_error: false,
@@ -948,25 +1047,75 @@ impl App {
         let desc = Self::describe_targets(&paths);
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let res = if permanent {
-                delete_permanent(&paths)
-            } else {
-                trash_paths(&paths)
-            };
-            match res {
-                Ok(_n) => {
-                    let verb = if permanent { "Deleted" } else { "Trashed" };
-                    let _ = tx.send(BgEvent::ToastMsg {
-                        message: format!("{verb} {desc}"),
-                        is_error: false,
-                    });
-                    let _ = tx.send(BgEvent::RefreshNeeded);
+            if permanent {
+                match delete_permanent(&paths) {
+                    Ok(_n) => {
+                        let _ = tx.send(BgEvent::ToastMsg {
+                            message: format!("Deleted {desc}"),
+                            is_error: false,
+                        });
+                        let _ = tx.send(BgEvent::RefreshNeeded);
+                    }
+                    Err(e) => {
+                        let _ = tx.send(BgEvent::ToastMsg { message: e, is_error: true });
+                    }
                 }
-                Err(e) => {
-                    let _ = tx.send(BgEvent::ToastMsg { message: e, is_error: true });
+            } else {
+                match trash_paths(&paths) {
+                    Ok(pairs) => {
+                        let _ = tx.send(BgEvent::PushUndo(UndoOp::Trashed { pairs }));
+                        let _ = tx.send(BgEvent::ToastMsg {
+                            message: format!("Trashed {desc}"),
+                            is_error: false,
+                        });
+                        let _ = tx.send(BgEvent::RefreshNeeded);
+                    }
+                    Err(e) => {
+                        let _ = tx.send(BgEvent::ToastMsg { message: e, is_error: true });
+                    }
                 }
             }
         });
+    }
+
+    pub fn open_trash_bin(&mut self) {
+        let items = fs_ops::list_trash();
+        self.modal = Some(Modal::TrashBin { items, cursor: 0 });
+    }
+
+    pub fn restore_trash_item(&mut self, item: crate::fs_ops::TrashItem, cursor: usize) {
+        match fs_ops::restore_from_trash(&item.orig_path, &item.trashed_path) {
+            Ok(_) => {
+                self.toast(format!("Restored \"{}\"", item.name), false);
+                self.reload_dir();
+                let items = fs_ops::list_trash();
+                let next_c = if items.is_empty() { 0 } else { cursor.min(items.len() - 1) };
+                self.modal = Some(Modal::TrashBin { items, cursor: next_c });
+            }
+            Err(e) => self.toast(e, true),
+        }
+    }
+
+    pub fn delete_trash_item(&mut self, item: crate::fs_ops::TrashItem, cursor: usize) {
+        match fs_ops::delete_from_trash(&item.trashed_path) {
+            Ok(_) => {
+                self.toast(format!("Permanently deleted \"{}\"", item.name), false);
+                let items = fs_ops::list_trash();
+                let next_c = if items.is_empty() { 0 } else { cursor.min(items.len() - 1) };
+                self.modal = Some(Modal::TrashBin { items, cursor: next_c });
+            }
+            Err(e) => self.toast(e, true),
+        }
+    }
+
+    pub fn empty_trash_bin(&mut self) {
+        match empty_trash() {
+            Ok(msg) => {
+                self.toast(msg, false);
+                self.modal = Some(Modal::TrashBin { items: Vec::new(), cursor: 0 });
+            }
+            Err(e) => self.toast(e, true),
+        }
     }
 
     pub fn cancel_disk_usage(&mut self) {
@@ -1115,7 +1264,8 @@ impl App {
                     }
                 }
             }
-            14 => self.open_disk_usage(cwd, false),
+            14 => self.open_disk_usage(cwd, true),
+            15 => self.open_trash_bin(),
             _ => {}
         }
     }
@@ -1182,11 +1332,12 @@ impl App {
                 };
                 self.change_dir(target);
             }
+            "trash" => self.open_trash_bin(),
             "trash-empty" => match empty_trash() {
                 Ok(m) => self.toast(m, false),
                 Err(e) => self.toast(e, true),
             },
-            "du" | "disk" => self.open_disk_usage(self.cwd.clone(), false),
+            "du" | "disk" => self.open_disk_usage(self.cwd.clone(), true),
             _ => self.toast(format!("Unknown command: :{cmd}"), true),
         }
     }
@@ -1197,6 +1348,7 @@ impl App {
                 let p = self.cwd.join(input.trim());
                 match fs::OpenOptions::new().create_new(true).write(true).open(&p) {
                     Ok(_) => {
+                        self.push_undo(UndoOp::Created { paths: vec![p.clone()] });
                         self.toast(format!("Created {}", p.file_name().unwrap_or_default().to_string_lossy()), false);
                         self.reload_dir();
                     }
@@ -1207,6 +1359,7 @@ impl App {
                 let p = self.cwd.join(input.trim());
                 match create_dir_safe(&p) {
                     Ok(_) => {
+                        self.push_undo(UndoOp::Created { paths: vec![p.clone()] });
                         self.toast(format!("Created directory {}", p.file_name().unwrap_or_default().to_string_lossy()), false);
                         self.reload_dir();
                     }
@@ -1220,6 +1373,7 @@ impl App {
                     let old_name = old.file_name().unwrap_or_default().to_string_lossy().into_owned();
                     match fs::rename(&old, &new_p) {
                         Ok(_) => {
+                            self.push_undo(UndoOp::Rename { from: new_p, to: old });
                             self.toast(format!("Renamed \"{old_name}\" -> \"{new_name}\""), false);
                             self.reload_dir();
                         }
