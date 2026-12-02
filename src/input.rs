@@ -1,4 +1,4 @@
-use crate::app::{App, ClipOp, Modal, Pane, PromptKind, SettingsTab};
+use crate::app::{App, Modal, Pane, PromptKind, SettingsTab};
 use crate::config::{key_event_to_string, KEYBIND_META};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
@@ -21,19 +21,11 @@ pub fn handle_key(app: &mut App, ev: KeyEvent) {
                 return;
             }
             if app.config.key_for("copy") == seq {
-                let t = app.active_targets();
-                if !t.is_empty() {
-                    app.toast(format!("Yanked {} item(s)", t.len()), false);
-                    app.clipboard = Some((ClipOp::Copy, t));
-                }
+                app.copy_to_clipboard();
                 return;
             }
             if app.config.key_for("cut") == seq {
-                let t = app.active_targets();
-                if !t.is_empty() {
-                    app.toast(format!("Cut {} item(s)", t.len()), false);
-                    app.clipboard = Some((ClipOp::Cut, t));
-                }
+                app.cut_to_clipboard();
                 return;
             }
             if app.config.key_for("paste") == seq {
@@ -65,6 +57,10 @@ pub fn handle_key(app: &mut App, ev: KeyEvent) {
         }
     }
 
+    if ev.code == KeyCode::Char('c') && ev.modifiers == KeyModifiers::CONTROL {
+        app.copy_to_clipboard();
+        return;
+    }
     if ev.code == KeyCode::F(2) || app.config.matches("settings", ev) {
         app.modal = Some(Modal::Settings {
             tab: SettingsTab::Appearance,
@@ -117,12 +113,15 @@ pub fn handle_key(app: &mut App, ev: KeyEvent) {
     } else if app.config.matches("visual_mode", ev) {
         if app.visual_anchor.is_some() {
             app.visual_anchor = None;
+            app.toast("Visual selection: OFF", false);
         } else {
             app.visual_anchor = Some(app.cursor);
             app.select_visual_range(app.cursor, app.cursor);
+            app.toast("Visual selection: ON", false);
         }
     } else if app.config.matches("select_all", ev) {
         app.select_all();
+        app.toast(format!("Selected {} item(s)", app.selected.len()), false);
     } else if app.config.matches("new_file", ev) {
         app.modal = Some(Modal::Prompt {
             kind: PromptKind::NewFile,
@@ -135,7 +134,7 @@ pub fn handle_key(app: &mut App, ev: KeyEvent) {
             title: "New Directory Name".to_string(),
             input: String::new(),
         });
-    } else if app.config.matches("perm_delete", ev) {
+    } else if app.config.matches("perm_delete", ev) || ev.code == KeyCode::Delete {
         app.trigger_delete(true);
     } else if app.config.matches("trash", ev) {
         app.trigger_delete(!app.config.behavior.use_trash);
@@ -157,14 +156,25 @@ pub fn handle_key(app: &mut App, ev: KeyEvent) {
         app.config.appearance.show_hidden = !app.config.appearance.show_hidden;
         let _ = app.config.save();
         app.reload_dir();
+        let state = if app.config.appearance.show_hidden { "shown" } else { "hidden" };
+        app.toast(format!("Hidden files: {state}"), false);
+    } else if ev.code == KeyCode::Char('u') && ev.modifiers == KeyModifiers::NONE {
+        app.open_disk_usage(app.cwd.clone(), false);
     } else if ev.code == KeyCode::Char('b') && ev.modifiers == KeyModifiers::NONE {
         app.left_show_bookmarks = !app.left_show_bookmarks;
+        let mode = if app.left_show_bookmarks { "Bookmarks" } else { "Tree" };
+        app.toast(format!("Sidebar: {mode}"), false);
     } else if ev.code == KeyCode::Esc {
+        let had_sel = !app.selected.is_empty() || app.visual_anchor.is_some();
+        let had_filter = !app.filter_query.is_empty();
         app.selected.clear();
         app.visual_anchor = None;
-        if !app.filter_query.is_empty() {
+        if had_filter {
             app.filter_query.clear();
             app.apply_filter();
+            app.toast("Cleared filter", false);
+        } else if had_sel {
+            app.toast("Cleared selection", false);
         }
     }
 }
@@ -214,11 +224,11 @@ fn handle_modal_key(app: &mut App, modal: Modal, ev: KeyEvent) {
         Modal::ArchMenu { mut cursor } => match ev.code {
             KeyCode::Esc | KeyCode::Char('x') => app.modal = None,
             KeyCode::Down | KeyCode::Char('j') => {
-                cursor = (cursor + 1) % 12;
+                cursor = (cursor + 1) % 15;
                 app.modal = Some(Modal::ArchMenu { cursor });
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                cursor = (cursor + 11) % 12;
+                cursor = (cursor + 14) % 15;
                 app.modal = Some(Modal::ArchMenu { cursor });
             }
             KeyCode::Enter => app.run_arch_action(cursor),
@@ -320,6 +330,68 @@ fn handle_modal_key(app: &mut App, modal: Modal, ev: KeyEvent) {
                             }
                         }
                     }
+                }
+            }
+            _ => {}
+        },
+        Modal::DiskUsage {
+            root,
+            items,
+            total_size,
+            mut cursor,
+            scanning,
+        } => match ev.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('u') => {
+                app.cancel_disk_usage();
+                app.modal = None;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !items.is_empty() && cursor + 1 < items.len() {
+                    cursor += 1;
+                }
+                app.modal = Some(Modal::DiskUsage {
+                    root,
+                    items,
+                    total_size,
+                    cursor,
+                    scanning,
+                });
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                cursor = cursor.saturating_sub(1);
+                app.modal = Some(Modal::DiskUsage {
+                    root,
+                    items,
+                    total_size,
+                    cursor,
+                    scanning,
+                });
+            }
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                if let Some(it) = items.get(cursor).cloned() {
+                    if it.is_dir {
+                        app.open_disk_usage(it.path, false);
+                    } else {
+                        app.cancel_disk_usage();
+                        app.modal = None;
+                        if let Some(parent) = it.path.parent().map(PathBuf::from) {
+                            app.change_dir(parent);
+                        }
+                    }
+                }
+            }
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Backspace => {
+                if let Some(parent) = root.parent() {
+                    app.open_disk_usage(parent.to_path_buf(), false);
+                }
+            }
+            KeyCode::Char('r') => {
+                app.open_disk_usage(root, true);
+            }
+            KeyCode::Char('D') => {
+                if let Some(it) = items.get(cursor).cloned() {
+                    app.execute_delete(vec![it.path], !app.config.behavior.use_trash);
+                    app.open_disk_usage(root, true);
                 }
             }
             _ => {}

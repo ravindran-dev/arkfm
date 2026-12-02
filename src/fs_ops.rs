@@ -5,9 +5,11 @@ use std::ffi::CString;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 #[derive(Debug, Clone)]
@@ -555,4 +557,277 @@ fn command_exists(bin: &str) -> bool {
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
+}
+
+#[derive(Debug, Clone)]
+pub struct DiskEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub size: u64,
+    pub file_count: usize,
+    pub scanning: bool,
+}
+
+struct FolderStats {
+    size: AtomicU64,
+    files: AtomicUsize,
+    pending: AtomicUsize,
+}
+
+fn scan_one_dir(
+    idx: usize,
+    dir: &Path,
+    depth: usize,
+    root_dev: u64,
+    stats: &[FolderStats],
+    queue: &std::sync::Mutex<Vec<(usize, PathBuf, usize)>>,
+    cancel: &AtomicBool,
+) {
+    if cancel.load(AtomicOrdering::Relaxed) {
+        stats[idx].pending.fetch_sub(1, AtomicOrdering::Release);
+        return;
+    }
+    if matches!(dir.to_str(), Some("/proc" | "/sys" | "/dev" | "/run")) {
+        stats[idx].pending.fetch_sub(1, AtomicOrdering::Release);
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        stats[idx].pending.fetch_sub(1, AtomicOrdering::Release);
+        return;
+    };
+
+    let mut subdirs = Vec::new();
+    let mut local_bytes = 0u64;
+    let mut local_files = 0usize;
+
+    for ent in rd.flatten() {
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            let p = ent.path();
+            if depth < 2 {
+                if let Ok(m) = fs::symlink_metadata(&p) {
+                    if m.dev() != root_dev {
+                        continue;
+                    }
+                }
+            }
+            subdirs.push((idx, p, depth + 1));
+        } else if let Ok(meta) = ent.metadata() {
+            local_bytes = local_bytes.saturating_add(meta.len());
+            local_files = local_files.saturating_add(1);
+        }
+    }
+
+    if local_bytes > 0 {
+        stats[idx].size.fetch_add(local_bytes, AtomicOrdering::Relaxed);
+    }
+    if local_files > 0 {
+        stats[idx].files.fetch_add(local_files, AtomicOrdering::Relaxed);
+    }
+
+    if !subdirs.is_empty() {
+        stats[idx].pending.fetch_add(subdirs.len(), AtomicOrdering::Relaxed);
+        let mut q = queue.lock().unwrap();
+        q.extend(subdirs);
+    }
+    stats[idx].pending.fetch_sub(1, AtomicOrdering::Release);
+}
+
+/// Scan direct folders and files in `root` using a work-stealing thread pool
+/// across all subdirectories, streaming sorted snapshots every ~80ms.
+pub fn scan_disk_usage_stream<F>(root: &Path, cancel: Arc<AtomicBool>, mut on_progress: F)
+where
+    F: FnMut(Vec<DiskEntry>, u64, bool),
+{
+    let Ok(root_meta) = fs::metadata(root) else {
+        on_progress(Vec::new(), 0, true);
+        return;
+    };
+    let root_dev = root_meta.dev();
+    let Ok(rd) = fs::read_dir(root) else {
+        on_progress(Vec::new(), 0, true);
+        return;
+    };
+
+    let mut file_entries = Vec::new();
+    let mut dir_meta: Vec<(String, PathBuf)> = Vec::new();
+    for ent in rd.flatten() {
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = ent.path();
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if ft.is_dir() {
+            if let Ok(m) = fs::symlink_metadata(&path) {
+                if m.dev() != root_dev {
+                    continue;
+                }
+            }
+            dir_meta.push((name, path));
+        } else if let Ok(meta) = ent.metadata() {
+            file_entries.push(DiskEntry {
+                name,
+                path,
+                is_dir: false,
+                size: meta.len(),
+                file_count: 1,
+                scanning: false,
+            });
+        }
+    }
+
+    if dir_meta.is_empty() {
+        let total: u64 = file_entries.iter().map(|e| e.size).sum();
+        file_entries.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
+        on_progress(file_entries, total, true);
+        return;
+    }
+
+    let stats: Vec<FolderStats> = (0..dir_meta.len())
+        .map(|_| FolderStats {
+            size: AtomicU64::new(0),
+            files: AtomicUsize::new(0),
+            pending: AtomicUsize::new(1),
+        })
+        .collect();
+
+    let initial_work: Vec<(usize, PathBuf, usize)> = dir_meta
+        .iter()
+        .enumerate()
+        .map(|(i, (_, p))| (i, p.clone(), 0))
+        .collect();
+    let queue = std::sync::Mutex::new(initial_work);
+
+    let build_snapshot = |stats: &[FolderStats]| -> (Vec<DiskEntry>, u64, bool) {
+        let mut list = file_entries.clone();
+        let mut all_done = true;
+        for (i, (name, path)) in dir_meta.iter().enumerate() {
+            let is_scanning = stats[i].pending.load(AtomicOrdering::Acquire) > 0;
+            if is_scanning {
+                all_done = false;
+            }
+            list.push(DiskEntry {
+                name: name.clone(),
+                path: path.clone(),
+                is_dir: true,
+                size: stats[i].size.load(AtomicOrdering::Relaxed),
+                file_count: stats[i].files.load(AtomicOrdering::Relaxed),
+                scanning: is_scanning,
+            });
+        }
+        let total: u64 = list.iter().map(|e| e.size).sum();
+        list.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
+        (list, total, all_done)
+    };
+
+    // Emit initial snapshot immediately (0ms)
+    let (init_list, init_total, _) = build_snapshot(&stats);
+    on_progress(init_list, init_total, false);
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(4, 16))
+        .unwrap_or(8);
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let queue = &queue;
+            let stats = &stats;
+            let cancel = &cancel;
+            s.spawn(move || loop {
+                if cancel.load(AtomicOrdering::Relaxed) {
+                    break;
+                }
+                let item = {
+                    let mut q = queue.lock().unwrap();
+                    q.pop()
+                };
+                match item {
+                    Some((idx, dir, depth)) => {
+                        scan_one_dir(idx, &dir, depth, root_dev, stats, queue, cancel);
+                    }
+                    None => {
+                        if stats.iter().all(|st| st.pending.load(AtomicOrdering::Acquire) == 0) {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }
+            });
+        }
+
+        loop {
+            if cancel.load(AtomicOrdering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            let (snap, total, all_done) = build_snapshot(&stats);
+            on_progress(snap, total, all_done);
+            if all_done {
+                break;
+            }
+        }
+    });
+}
+
+/// Copy selected paths to the Wayland system clipboard via `wl-copy` (non-blocking).
+/// Single images are placed as image data so they paste directly into apps/browsers;
+/// other files and multi-selections are placed as `text/uri-list`.
+pub fn copy_to_system_clipboard(paths: &[PathBuf]) {
+    if paths.is_empty() || !command_exists("wl-copy") {
+        return;
+    }
+    if paths.len() == 1 && is_image_file(&paths[0]) {
+        let p = &paths[0];
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        let mime = match ext.as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            "bmp" => "image/bmp",
+            "svg" => "image/svg+xml",
+            _ => "image/png",
+        };
+        if let Ok(file) = fs::File::open(p) {
+            let _ = Command::new("wl-copy")
+                .args(["--type", mime])
+                .stdin(Stdio::from(file))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            return;
+        }
+    }
+    let uris: String = paths
+        .iter()
+        .map(|p| {
+            let abs = p.canonicalize().unwrap_or_else(|_| p.clone());
+            format!("file://{}\n", abs.display())
+        })
+        .collect();
+    if let Ok(mut child) = Command::new("wl-copy")
+        .args(["--type", "text/uri-list"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let _ = stdin.write_all(uris.as_bytes());
+        }
+    }
 }

@@ -96,6 +96,13 @@ pub enum Modal {
         results: Vec<PathBuf>,
         cursor: usize,
     },
+    DiskUsage {
+        root: PathBuf,
+        items: Vec<crate::fs_ops::DiskEntry>,
+        total_size: u64,
+        cursor: usize,
+        scanning: bool,
+    },
     ImageViewer {
         path: PathBuf,
         dims: String,
@@ -146,6 +153,12 @@ pub enum BgEvent {
     FuzzyResults {
         query: String,
         results: Vec<PathBuf>,
+    },
+    DiskUsageReady {
+        root: PathBuf,
+        items: Vec<crate::fs_ops::DiskEntry>,
+        total_size: u64,
+        done: bool,
     },
     ToastMsg {
         message: String,
@@ -204,6 +217,8 @@ pub struct App {
     pub term_size: (u16, u16),
     pub kitty_target: Option<(PathBuf, Vec<u8>, Rect)>,
     pub image_cache: HashMap<PathBuf, ((u32, u32), Vec<u8>)>,
+    pub disk_cache: HashMap<PathBuf, (Vec<crate::fs_ops::DiskEntry>, u64)>,
+    pub disk_scan_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub video_session: Option<VideoSession>,
     pub tx: Sender<BgEvent>,
 }
@@ -258,6 +273,8 @@ impl App {
             term_size: (120, 40),
             kitty_target: None,
             image_cache: HashMap::new(),
+            disk_cache: HashMap::new(),
+            disk_scan_cancel: None,
             video_session: None,
             tx,
         };
@@ -283,6 +300,51 @@ impl App {
     pub fn prune_toasts(&mut self) {
         let now = Instant::now();
         self.toasts.retain(|t| t.expires > now);
+    }
+
+    /// Format a human-friendly description of one or more target paths for toast messages.
+    pub fn describe_targets(paths: &[PathBuf]) -> String {
+        if paths.len() == 1 {
+            let p = &paths[0];
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string());
+            if p.is_dir() {
+                format!("folder \"{name}\"")
+            } else if is_image_file(p) {
+                format!("image \"{name}\"")
+            } else if is_video_file(p) {
+                format!("video \"{name}\"")
+            } else {
+                format!("\"{name}\"")
+            }
+        } else {
+            format!("{} items", paths.len())
+        }
+    }
+
+    pub fn copy_to_clipboard(&mut self) {
+        let t = self.active_targets();
+        if t.is_empty() {
+            self.toast("Nothing selected to copy", true);
+            return;
+        }
+        let desc = Self::describe_targets(&t);
+        fs_ops::copy_to_system_clipboard(&t);
+        self.clipboard = Some((ClipOp::Copy, t));
+        self.toast(format!("Copied {desc} to clipboard"), false);
+    }
+
+    pub fn cut_to_clipboard(&mut self) {
+        let t = self.active_targets();
+        if t.is_empty() {
+            self.toast("Nothing selected to cut", true);
+            return;
+        }
+        let desc = Self::describe_targets(&t);
+        self.clipboard = Some((ClipOp::Cut, t));
+        self.toast(format!("Cut {desc} to clipboard"), false);
     }
 
     pub fn reload_dir(&mut self) {
@@ -419,6 +481,37 @@ impl App {
                     results,
                     cursor: 0,
                 });
+            }
+            BgEvent::DiskUsageReady {
+                root,
+                items,
+                total_size,
+                done,
+            } => {
+                if done {
+                    self.disk_cache.insert(root.clone(), (items.clone(), total_size));
+                }
+                if let Some(Modal::DiskUsage {
+                    root: cur_root,
+                    cursor,
+                    ..
+                }) = &self.modal
+                {
+                    if *cur_root == root {
+                        let clamped = if items.is_empty() {
+                            0
+                        } else {
+                            (*cursor).min(items.len() - 1)
+                        };
+                        self.modal = Some(Modal::DiskUsage {
+                            root,
+                            items,
+                            total_size,
+                            cursor: clamped,
+                            scanning: !done,
+                        });
+                    }
+                }
             }
             BgEvent::ToastMsg { message, is_error } => self.toast(message, is_error),
             BgEvent::VideoFrame { rows, position } => {
@@ -557,6 +650,18 @@ impl App {
         }
         if is_video_file(&entry.path) {
             self.open_inbuilt_video(entry.path);
+            return;
+        }
+        let is_web = entry
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "html" | "htm" | "xhtml" | "mhtml"));
+        if is_web {
+            match open_xdg(&entry.path) {
+                Ok(_) => self.toast(format!("Opening \"{}\" in browser", entry.name), false),
+                Err(e) => self.toast(e, true),
+            }
             return;
         }
         if fs_ops::is_text_like(&entry.path) {
@@ -797,6 +902,7 @@ impl App {
             self.toast("Clipboard is empty", false);
             return;
         };
+        let desc = Self::describe_targets(&sources);
         let dest = self.cwd.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
@@ -805,10 +911,10 @@ impl App {
                 ClipOp::Cut => move_paths(&sources, &dest),
             };
             match res {
-                Ok(n) => {
-                    let verb = if op == ClipOp::Copy { "Copied" } else { "Moved" };
+                Ok(_n) => {
+                    let verb = if op == ClipOp::Copy { "Pasted" } else { "Moved" };
                     let _ = tx.send(BgEvent::ToastMsg {
-                        message: format!("{verb} {n} item(s)"),
+                        message: format!("{verb} {desc}"),
                         is_error: false,
                     });
                     let _ = tx.send(BgEvent::RefreshNeeded);
@@ -839,6 +945,7 @@ impl App {
     }
 
     pub fn execute_delete(&mut self, paths: Vec<PathBuf>, permanent: bool) {
+        let desc = Self::describe_targets(&paths);
         let tx = self.tx.clone();
         thread::spawn(move || {
             let res = if permanent {
@@ -847,10 +954,10 @@ impl App {
                 trash_paths(&paths)
             };
             match res {
-                Ok(n) => {
+                Ok(_n) => {
                     let verb = if permanent { "Deleted" } else { "Trashed" };
                     let _ = tx.send(BgEvent::ToastMsg {
-                        message: format!("{verb} {n} item(s)"),
+                        message: format!("{verb} {desc}"),
                         is_error: false,
                     });
                     let _ = tx.send(BgEvent::RefreshNeeded);
@@ -859,6 +966,48 @@ impl App {
                     let _ = tx.send(BgEvent::ToastMsg { message: e, is_error: true });
                 }
             }
+        });
+    }
+
+    pub fn cancel_disk_usage(&mut self) {
+        if let Some(flag) = self.disk_scan_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub fn open_disk_usage(&mut self, root: PathBuf, force_rescan: bool) {
+        self.cancel_disk_usage();
+        if !force_rescan {
+            if let Some((items, total_size)) = self.disk_cache.get(&root).cloned() {
+                self.modal = Some(Modal::DiskUsage {
+                    root,
+                    items,
+                    total_size,
+                    cursor: 0,
+                    scanning: false,
+                });
+                return;
+            }
+        }
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.disk_scan_cancel = Some(std::sync::Arc::clone(&cancel));
+        self.modal = Some(Modal::DiskUsage {
+            root: root.clone(),
+            items: Vec::new(),
+            total_size: 0,
+            cursor: 0,
+            scanning: true,
+        });
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            fs_ops::scan_disk_usage_stream(&root, cancel, |items, total_size, done| {
+                let _ = tx.send(BgEvent::DiskUsageReady {
+                    root: root.clone(),
+                    items,
+                    total_size,
+                    done,
+                });
+            });
         });
     }
 
@@ -881,8 +1030,9 @@ impl App {
                 });
             }
             1 => {
-                if let Err(e) = open_terminal(&cwd) {
-                    self.toast(e, true);
+                match open_terminal(&cwd) {
+                    Ok(_) => self.toast(format!("Opened terminal in {}", cwd.display()), false),
+                    Err(e) => self.toast(e, true),
                 }
             }
             2 => {
@@ -932,20 +1082,8 @@ impl App {
                     self.open_inbuilt_video(e.path);
                 }
             }
-            7 => {
-                let t = self.active_targets();
-                if !t.is_empty() {
-                    self.toast(format!("Copied {} item(s)", t.len()), false);
-                    self.clipboard = Some((ClipOp::Copy, t));
-                }
-            }
-            8 => {
-                let t = self.active_targets();
-                if !t.is_empty() {
-                    self.toast(format!("Cut {} item(s)", t.len()), false);
-                    self.clipboard = Some((ClipOp::Cut, t));
-                }
-            }
+            7 => self.copy_to_clipboard(),
+            8 => self.cut_to_clipboard(),
             9 => self.paste_clipboard(),
             10 => {
                 if let Some(e) = cur {
@@ -957,6 +1095,27 @@ impl App {
                 }
             }
             11 => self.trigger_delete(!self.config.behavior.use_trash),
+            12 => {
+                if let Some(e) = cur {
+                    if !e.is_dir {
+                        self.pending_external = Some(ExternalCmd::Editor {
+                            editor: self.config.behavior.editor.clone(),
+                            file: e.path,
+                        });
+                    } else {
+                        self.toast("Select a file to edit", true);
+                    }
+                }
+            }
+            13 => {
+                if let Some(e) = cur {
+                    match open_xdg(&e.path) {
+                        Ok(_) => self.toast(format!("Opened \"{}\" externally", e.name), false),
+                        Err(err) => self.toast(err, true),
+                    }
+                }
+            }
+            14 => self.open_disk_usage(cwd, false),
             _ => {}
         }
     }
@@ -989,6 +1148,8 @@ impl App {
                 self.config.appearance.show_hidden = !self.config.appearance.show_hidden;
                 let _ = self.config.save();
                 self.reload_dir();
+                let state = if self.config.appearance.show_hidden { "shown" } else { "hidden" };
+                self.toast(format!("Hidden files: {state}"), false);
             }
             "theme" => {
                 if let Some(t) = ThemePreset::from_name(arg) {
@@ -1025,6 +1186,7 @@ impl App {
                 Ok(m) => self.toast(m, false),
                 Err(e) => self.toast(e, true),
             },
+            "du" | "disk" => self.open_disk_usage(self.cwd.clone(), false),
             _ => self.toast(format!("Unknown command: :{cmd}"), true),
         }
     }
@@ -1053,10 +1215,12 @@ impl App {
             }
             PromptKind::Rename(old) => {
                 if let Some(parent) = old.parent() {
-                    let new_p = parent.join(input.trim());
+                    let new_name = input.trim();
+                    let new_p = parent.join(new_name);
+                    let old_name = old.file_name().unwrap_or_default().to_string_lossy().into_owned();
                     match fs::rename(&old, &new_p) {
                         Ok(_) => {
-                            self.toast("Renamed", false);
+                            self.toast(format!("Renamed \"{old_name}\" -> \"{new_name}\""), false);
                             self.reload_dir();
                         }
                         Err(e) => self.toast(e.to_string(), true),

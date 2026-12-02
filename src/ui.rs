@@ -378,16 +378,22 @@ fn draw_panes(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
                             | Modal::VideoPlayer { .. }
                             | Modal::Help { .. }
                             | Modal::FuzzyResults { .. }
+                            | Modal::DiskUsage { .. }
                     )
                 );
                 if !covered {
                     let top_off = (meta.len() + 1) as u16;
-                    if pchunks[2].height > top_off + 2 && pchunks[2].width > 4 {
+                    let toast_rows = if app.toasts.is_empty() {
+                        0
+                    } else {
+                        (app.toasts.len().min(3) as u16) * 3 + 1
+                    };
+                    if pchunks[2].height > top_off + 2 + toast_rows && pchunks[2].width > 4 {
                         let box_rect = Rect::new(
                             pchunks[2].x + 1,
                             pchunks[2].y + top_off,
                             pchunks[2].width.saturating_sub(2),
-                            pchunks[2].height.saturating_sub(top_off + 1),
+                            pchunks[2].height.saturating_sub(top_off + 1 + toast_rows),
                         );
                         let img_rect = fit_rect_aspect(box_rect, dims_px.0, dims_px.1);
                         let p = app
@@ -583,7 +589,7 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &mut App, modal: &Modal, theme: &T
         Modal::ArchMenu { cursor } => {
             let max_right = app.hitboxes.right_area.x.saturating_sub(2).max(44);
             let w = max_right.min(54);
-            let h = 14u16.min(area.height.saturating_sub(4));
+            let h = 17u16.min(area.height.saturating_sub(4));
             let x = max_right.saturating_sub(w) / 2 + 1;
             let y = (area.height.saturating_sub(h)) / 2;
             let box_area = Rect::new(x, y, w, h);
@@ -601,6 +607,9 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &mut App, modal: &Modal, theme: &T
                 "Paste from clipboard (pp)",
                 "Rename selected item (cw)",
                 "Move to XDG Trash (D)",
+                "Open in Editor ($EDITOR)",
+                "Open in Browser / Default App (xdg-open)",
+                "Disk Usage Monitor (folders & files) [u]",
             ];
             let items: Vec<ListItem> = opts
                 .iter()
@@ -768,6 +777,142 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &mut App, modal: &Modal, theme: &T
                 .collect();
             f.render_widget(List::new(items).style(Style::default().bg(theme.bg_modal)), inner);
         }
+        Modal::DiskUsage {
+            root,
+            items,
+            total_size,
+            cursor,
+            scanning,
+        } => {
+            let box_area = centered_rect(86, 82, area);
+            let status_tag = if *scanning {
+                "Scanning..."
+            } else {
+                "Sorted by size (largest first)"
+            };
+            let title = format!("Disk Usage Monitor · {status_tag}");
+            let inner = render_modal_frame(f, box_area, &title, false, theme.border_modal, theme);
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(2),
+                    Constraint::Length(1),
+                    Constraint::Min(0),
+                    Constraint::Length(1),
+                ])
+                .split(inner);
+
+            let total_str = crate::fs_ops::format_bytes(*total_size);
+            let loc_line = Line::from(vec![
+                Span::styled(" Location: ", Style::default().fg(theme.icon_folder).add_modifier(Modifier::BOLD)),
+                Span::styled(root.display().to_string(), Style::default().fg(theme.fg_primary)),
+                Span::styled(
+                    format!("   Total: {total_str}  ({} items)", items.len()),
+                    Style::default().fg(theme.status_enabled).add_modifier(Modifier::BOLD),
+                ),
+            ]);
+            f.render_widget(
+                Paragraph::new(vec![loc_line, Line::from("")])
+                    .style(Style::default().bg(theme.bg_modal)),
+                chunks[0],
+            );
+
+            let hdr_w = chunks[1].width as usize;
+            let name_w = hdr_w.saturating_sub(36).max(16);
+            let hdr_line = format!(
+                " {:<name_w$} {:>9}  {:<12} {:>8}",
+                "NAME", "SIZE", "SHARE", "FILES",
+                name_w = name_w
+            );
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    hdr_line,
+                    Style::default().fg(theme.fg_secondary).bg(theme.bg_modal).add_modifier(Modifier::BOLD),
+                ))),
+                chunks[1],
+            );
+
+            if *scanning && items.is_empty() {
+                f.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        "  Calculating folder & file sizes...",
+                        Style::default().fg(theme.icon_folder).bg(theme.bg_modal),
+                    ))),
+                    chunks[2],
+                );
+            } else if items.is_empty() {
+                f.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        "  (Empty directory)",
+                        Style::default().fg(theme.fg_secondary).bg(theme.bg_modal),
+                    ))),
+                    chunks[2],
+                );
+            } else {
+                let vis_h = chunks[2].height.max(1) as usize;
+                let offset = if *cursor >= vis_h { *cursor - vis_h + 1 } else { 0 };
+                let nerd = app.config.appearance.nerd_icons;
+                let rows: Vec<ListItem> = items
+                    .iter()
+                    .enumerate()
+                    .skip(offset)
+                    .take(vis_h)
+                    .map(|(i, it)| {
+                        let st = if i == *cursor {
+                            theme.row_selected()
+                        } else {
+                            Style::default().fg(if it.is_dir { theme.icon_folder } else { theme.fg_primary }).bg(theme.bg_modal)
+                        };
+                        let icon = if it.is_dir {
+                            if nerd { " " } else { "[D] " }
+                        } else if nerd {
+                            " "
+                        } else {
+                            "    "
+                        };
+                        let mut label = format!("{icon}{}", it.name);
+                        if label.chars().count() > name_w {
+                            label = label.chars().take(name_w.saturating_sub(1)).collect::<String>() + "…";
+                        }
+                        let pct = if *total_size > 0 {
+                            (it.size as f64 / *total_size as f64) * 100.0
+                        } else {
+                            0.0
+                        };
+                        let filled = ((pct / 100.0) * 6.0).round().clamp(0.0, 6.0) as usize;
+                        let bar: String = "█".repeat(filled) + &"░".repeat(6 - filled);
+                        let share = format!("{bar} {:>4.1}%", pct);
+                        let sz = if it.scanning && it.size == 0 {
+                            "scanning…".to_string()
+                        } else if it.scanning {
+                            format!("~{}", crate::fs_ops::format_bytes(it.size))
+                        } else {
+                            crate::fs_ops::format_bytes(it.size)
+                        };
+                        let fc = if it.is_dir {
+                            format!("{} f", it.file_count)
+                        } else {
+                            "file".to_string()
+                        };
+                        let text = format!(
+                            " {:<name_w$} {:>9}  {:<12} {:>8}",
+                            label, sz, share, fc,
+                            name_w = name_w
+                        );
+                        ListItem::new(Line::from(Span::styled(text, st)))
+                    })
+                    .collect();
+                f.render_widget(List::new(rows).style(Style::default().bg(theme.bg_modal)), chunks[2]);
+            }
+
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    " j/k move · Enter drill/open · h/Backspace parent · D trash · r rescan · Esc close",
+                    Style::default().fg(theme.fg_secondary).bg(theme.bg_modal),
+                ))),
+                chunks[3],
+            );
+        }
         Modal::ImageViewer { path, dims, dims_px, rows, png, zoom, slideshow, .. } => {
             let box_area = centered_rect(94, 92, area);
             f.render_widget(Clear, box_area);
@@ -922,16 +1067,28 @@ fn fmt_secs(s: f64) -> String {
 }
 
 fn draw_toasts(f: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let nerd = app.config.appearance.nerd_icons;
     for (i, t) in app.toasts.iter().rev().take(3).enumerate() {
-        let w = (t.message.chars().count() as u16 + 4).min(area.width.saturating_sub(4));
-        let y = area.height.saturating_sub(4 + (i as u16) * 3);
-        let x = area.width.saturating_sub(w + 2);
+        let icon = if t.is_error {
+            if nerd { "󰅙 " } else { "! " }
+        } else if nerd {
+            "󰄬 "
+        } else {
+            "i "
+        };
+        let title = if t.is_error { " Error " } else { " Info " };
+        let text = format!(" {icon}{}", t.message);
+        let w = (text.chars().count() as u16 + 4)
+            .max(title.len() as u16 + 4)
+            .min(area.width.saturating_sub(4));
+        let y = area.height.saturating_sub(5 + (i as u16) * 3);
+        let x = area.width.saturating_sub(w + 3);
         let rect = Rect::new(x, y, w, 3);
         let color = if t.is_error { theme.error } else { theme.status_enabled };
-        let inner = render_modal_frame(f, rect, "", false, color, theme);
+        let inner = render_modal_frame(f, rect, title, false, color, theme);
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                format!(" {}", t.message),
+                text,
                 Style::default().fg(color).bg(theme.bg_modal),
             ))),
             inner,

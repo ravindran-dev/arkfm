@@ -286,7 +286,6 @@ impl Config {
 pub fn key_event_to_string(ev: KeyEvent) -> String {
     let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
     let alt = ev.modifiers.contains(KeyModifiers::ALT);
-    let shift = ev.modifiers.contains(KeyModifiers::SHIFT);
 
     let mut prefix = String::new();
     if ctrl {
@@ -301,8 +300,6 @@ pub fn key_event_to_string(ev: KeyEvent) -> String {
         KeyCode::Char(c) => {
             if ctrl || alt {
                 format!("{prefix}{}", c.to_ascii_lowercase())
-            } else if shift && c.is_ascii_alphabetic() {
-                format!("Shift+{}", c.to_ascii_uppercase())
             } else {
                 c.to_string()
             }
