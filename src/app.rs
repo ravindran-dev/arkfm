@@ -1,8 +1,11 @@
 use crate::config::{Config, ImagePreviewMode, SortBy, KEYBIND_META};
 use crate::fs_ops::{
     self, copy_paths, create_dir_safe, delete_permanent, disk_usage, empty_trash, extract_archive,
-    fuzzy_find, git_status, is_image_file, is_video_file, move_paths, open_image, open_terminal,
-    open_xdg, pacman_owner, read_dir_sorted, toggle_executable, trash_paths, Entry,
+    fuzzy_find, git_status, is_image_file, is_video_file, list_removable_drives, mount_drive,
+    mount_mtp_drive, move_paths, open_image, open_terminal, open_xdg, pacman_owner,
+    read_dir_sorted, run_transfer_job, scan_transfer_sources, toggle_executable, trash_paths,
+    unmount_drive, DriveInfo, DuplicatePolicy, Entry, TransferFilter, TransferItem, TransferOrg,
+    TransferProgress, TransferScanSummary,
 };
 use crate::media::{decode_image_halfblocks, encode_png_bytes, is_kitty, HalfBlockRows, VideoSession};
 use crate::preview::{load_preview, PreviewContent};
@@ -66,6 +69,7 @@ pub enum PromptKind {
     Filter,
     FuzzySearch,
     CommandPalette,
+    PhotoTransferDest,
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +110,30 @@ pub enum Modal {
     TrashBin {
         items: Vec<crate::fs_ops::TrashItem>,
         cursor: usize,
+    },
+    Drives {
+        drives: Vec<DriveInfo>,
+        cursor: usize,
+    },
+    PhotoTransfer {
+        sources: Vec<PathBuf>,
+        source_label: String,
+        dest_candidates: Vec<(String, PathBuf)>,
+        dest_idx: usize,
+        filter: TransferFilter,
+        org: TransferOrg,
+        is_move: bool,
+        dup: DuplicatePolicy,
+        row_cursor: usize,
+        scanning: bool,
+        items: Vec<TransferItem>,
+        total_bytes: u64,
+        photo_count: usize,
+        video_count: usize,
+        other_count: usize,
+    },
+    TransferProgress {
+        progress: TransferProgress,
     },
     ImageViewer {
         path: PathBuf,
@@ -157,6 +185,7 @@ pub enum BgEvent {
         left_entries: Vec<Entry>,
         git: Option<(String, bool)>,
         disk: Option<(u64, u64)>,
+        mtime: Option<std::time::SystemTime>,
     },
     PreviewLoaded {
         req_id: u64,
@@ -186,6 +215,18 @@ pub enum BgEvent {
         dims_px: (u32, u32),
         png: Vec<u8>,
     },
+    DrivesLoaded(Vec<DriveInfo>),
+    DriveMounted {
+        label: String,
+        mount_point: PathBuf,
+        open_after: bool,
+        open_transfer: bool,
+    },
+    TransferScanned {
+        filter: TransferFilter,
+        summary: TransferScanSummary,
+    },
+    TransferUpdate(TransferProgress),
     RefreshNeeded,
 }
 
@@ -233,6 +274,17 @@ pub struct App {
     pub image_cache: HashMap<PathBuf, ((u32, u32), Vec<u8>)>,
     pub disk_cache: HashMap<PathBuf, (Vec<crate::fs_ops::DiskEntry>, u64)>,
     pub disk_scan_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub drives: Vec<DriveInfo>,
+    pub known_drive_keys: HashSet<String>,
+    pub initial_drives_loaded: bool,
+    pub last_drive_refresh: Instant,
+    pub cwd_mtime: Option<std::time::SystemTime>,
+    pub last_dir_watch: Instant,
+    pub pending_focus_name: Option<String>,
+    pub preserve_sel_on_load: bool,
+    pub active_transfer: Option<TransferProgress>,
+    pub transfer_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub pending_transfer_draft: Option<Modal>,
     pub video_session: Option<VideoSession>,
     pub tx: Sender<BgEvent>,
 }
@@ -243,7 +295,7 @@ impl App {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/"));
-        let bookmarks = vec![
+        let mut bookmarks = vec![
             ("Home".into(), home.clone()),
             ("Desktop".into(), home.join("Desktop")),
             ("Documents".into(), home.join("Documents")),
@@ -251,9 +303,12 @@ impl App {
             ("Music".into(), home.join("Music")),
             ("Pictures".into(), home.join("Pictures")),
             ("Videos".into(), home.join("Videos")),
-            ("/etc".into(), PathBuf::from("/etc")),
-            ("/mnt".into(), PathBuf::from("/mnt")),
         ];
+        if home.join("photo").is_dir() {
+            bookmarks.push(("Photo".into(), home.join("photo")));
+        }
+        bookmarks.push(("/etc".into(), PathBuf::from("/etc")));
+        bookmarks.push(("/mnt".into(), PathBuf::from("/mnt")));
 
         let mut app = Self {
             config,
@@ -290,9 +345,21 @@ impl App {
             image_cache: HashMap::new(),
             disk_cache: HashMap::new(),
             disk_scan_cancel: None,
+            drives: Vec::new(),
+            known_drive_keys: HashSet::new(),
+            initial_drives_loaded: false,
+            last_drive_refresh: Instant::now() - Duration::from_secs(60),
+            cwd_mtime: None,
+            last_dir_watch: Instant::now(),
+            pending_focus_name: None,
+            preserve_sel_on_load: false,
+            active_transfer: None,
+            transfer_cancel: None,
+            pending_transfer_draft: None,
             video_session: None,
             tx,
         };
+        app.refresh_drives(true);
         app.reload_dir();
         app
     }
@@ -363,12 +430,25 @@ impl App {
     }
 
     pub fn reload_dir(&mut self) {
+        self.reload_dir_opts(false, false);
+    }
+
+    pub fn reload_dir_opts(&mut self, preserve_cursor: bool, preserve_selection: bool) {
+        self.pending_focus_name = if preserve_cursor {
+            self.current_entry().map(|e| e.name.clone())
+        } else {
+            None
+        };
+        self.preserve_sel_on_load = preserve_selection;
         self.dir_req_id += 1;
         let req_id = self.dir_req_id;
         let cwd = self.cwd.clone();
         let show_hidden = self.config.appearance.show_hidden;
         let sort = self.config.sorting.clone();
         let tx = self.tx.clone();
+        if self.last_drive_refresh.elapsed() >= Duration::from_secs(3) {
+            self.refresh_drives(false);
+        }
 
         thread::spawn(move || {
             let entries = read_dir_sorted(&cwd, show_hidden, &sort);
@@ -378,6 +458,7 @@ impl App {
                 .unwrap_or_default();
             let git = git_status(&cwd);
             let disk = disk_usage(&cwd);
+            let mtime = fs::metadata(&cwd).and_then(|m| m.modified()).ok();
             let _ = tx.send(BgEvent::DirLoaded {
                 req_id,
                 cwd,
@@ -385,8 +466,31 @@ impl App {
                 left_entries,
                 git,
                 disk,
+                mtime,
             });
         });
+    }
+
+    pub fn force_refresh(&mut self) {
+        self.disk_cache.clear();
+        self.image_cache.clear();
+        self.refresh_drives(true);
+        self.reload_dir_opts(true, true);
+        self.toast("Refreshed directory & devices", false);
+    }
+
+    pub fn tick_dir_watch(&mut self) {
+        if self.last_dir_watch.elapsed() < Duration::from_millis(1500) {
+            return;
+        }
+        self.last_dir_watch = Instant::now();
+        if let Some(prev_mt) = self.cwd_mtime {
+            if let Ok(cur_mt) = fs::metadata(&self.cwd).and_then(|m| m.modified()) {
+                if cur_mt != prev_mt {
+                    self.reload_dir_opts(true, true);
+                }
+            }
+        }
     }
 
     pub fn apply_filter(&mut self) {
@@ -398,6 +502,15 @@ impl App {
             .filter(|(_, e)| q.is_empty() || e.name.to_lowercase().contains(&q))
             .map(|(i, _)| i)
             .collect();
+        if let Some(focus_name) = self.pending_focus_name.take() {
+            if let Some(pos) = self
+                .filtered
+                .iter()
+                .position(|&ri| self.entries[ri].name == focus_name)
+            {
+                self.cursor = pos;
+            }
+        }
         if self.filtered.is_empty() {
             self.cursor = 0;
         } else if self.cursor >= self.filtered.len() {
@@ -459,19 +572,38 @@ impl App {
                 left_entries,
                 git,
                 disk,
+                mtime,
             } => {
                 if req_id != self.dir_req_id || cwd != self.cwd {
                     return;
                 }
+                self.cwd_mtime = mtime;
+                let preserve_sel = self.preserve_sel_on_load;
+                self.preserve_sel_on_load = false;
                 match entries {
                     Ok(list) => {
+                        let unchanged = preserve_sel
+                            && list.len() == self.entries.len()
+                            && list.iter().zip(self.entries.iter()).all(|(a, b)| {
+                                a.name == b.name && a.size == b.size && a.modified == b.modified
+                            });
                         self.entries = list;
                         self.left_entries = left_entries;
                         self.git_info = git;
                         self.disk_info = disk;
-                        self.selected.clear();
-                        self.visual_anchor = None;
-                        self.apply_filter();
+                        if preserve_sel {
+                            let valid: HashSet<PathBuf> =
+                                self.entries.iter().map(|e| e.path.clone()).collect();
+                            self.selected.retain(|p| valid.contains(p));
+                        } else {
+                            self.selected.clear();
+                            self.visual_anchor = None;
+                        }
+                        if !unchanged {
+                            self.apply_filter();
+                        } else {
+                            self.pending_focus_name = None;
+                        }
                     }
                     Err(err) => self.toast(err, true),
                 }
@@ -560,9 +692,132 @@ impl App {
                 self.image_cache.insert(path, (dims_px, png));
             }
             BgEvent::PushUndo(op) => self.push_undo(op),
+            BgEvent::DrivesLoaded(drives) => {
+                let new_keys: HashSet<String> = drives.iter().map(|d| d.unique_key()).collect();
+                let added_idx = if self.initial_drives_loaded {
+                    drives.iter().position(|d| !self.known_drive_keys.contains(&d.unique_key()))
+                } else {
+                    None
+                };
+                self.known_drive_keys = new_keys;
+                self.drives = drives.clone();
+
+                if !self.initial_drives_loaded {
+                    self.initial_drives_loaded = true;
+                    if let Some(d) = drives.iter().find(|d| d.is_mtp || d.mount_point.is_some()) {
+                        self.toast(
+                            format!("Device ready: {} (press U for Drives / P to transfer)", d.display_name()),
+                            false,
+                        );
+                    }
+                } else if let Some(idx) = added_idx {
+                    let name = drives[idx].display_name();
+                    self.toast(format!("Connected: {name}"), false);
+                    if self.modal.is_none() {
+                        self.modal = Some(Modal::Drives {
+                            drives: drives.clone(),
+                            cursor: idx,
+                        });
+                    }
+                }
+
+                if let Some(Modal::Drives { cursor, .. }) = &self.modal {
+                    let clamped = if drives.is_empty() {
+                        0
+                    } else {
+                        (*cursor).min(drives.len() - 1)
+                    };
+                    self.modal = Some(Modal::Drives {
+                        drives,
+                        cursor: clamped,
+                    });
+                }
+            }
+            BgEvent::DriveMounted {
+                label,
+                mount_point,
+                open_after,
+                open_transfer,
+            } => {
+                self.toast(format!("Mounted {label} at {}", mount_point.display()), false);
+                self.refresh_drives(true);
+                if open_transfer {
+                    self.open_photo_transfer(Some(vec![mount_point]), None);
+                } else if open_after {
+                    self.modal = None;
+                    self.change_dir(mount_point);
+                }
+            }
+            BgEvent::TransferScanned { filter, summary } => {
+                if let Some(Modal::PhotoTransfer {
+                    sources,
+                    source_label,
+                    dest_candidates,
+                    dest_idx,
+                    filter: cur_filter,
+                    org,
+                    is_move,
+                    dup,
+                    row_cursor,
+                    ..
+                }) = self.modal.take()
+                {
+                    if cur_filter == filter {
+                        self.modal = Some(Modal::PhotoTransfer {
+                            sources,
+                            source_label,
+                            dest_candidates,
+                            dest_idx,
+                            filter,
+                            org,
+                            is_move,
+                            dup,
+                            row_cursor,
+                            scanning: false,
+                            items: summary.items,
+                            total_bytes: summary.total_bytes,
+                            photo_count: summary.photo_count,
+                            video_count: summary.video_count,
+                            other_count: summary.other_count,
+                        });
+                    } else {
+                        self.modal = Some(Modal::PhotoTransfer {
+                            sources,
+                            source_label,
+                            dest_candidates,
+                            dest_idx,
+                            filter: cur_filter,
+                            org,
+                            is_move,
+                            dup,
+                            row_cursor,
+                            scanning: true,
+                            items: Vec::new(),
+                            total_bytes: 0,
+                            photo_count: 0,
+                            video_count: 0,
+                            other_count: 0,
+                        });
+                    }
+                }
+            }
+            BgEvent::TransferUpdate(prog) => {
+                if prog.done {
+                    self.active_transfer = None;
+                    self.transfer_cancel = None;
+                    if matches!(self.modal, Some(Modal::TransferProgress { .. })) {
+                        self.modal = None;
+                    }
+                } else {
+                    self.active_transfer = Some(prog.clone());
+                    if matches!(self.modal, Some(Modal::TransferProgress { .. })) {
+                        self.modal = Some(Modal::TransferProgress { progress: prog });
+                    }
+                }
+            }
             BgEvent::RefreshNeeded => {
                 self.disk_cache.clear();
-                self.reload_dir();
+                self.reload_dir_opts(true, true);
                 if let Some(Modal::DiskUsage { root, .. }) = &self.modal {
                     let r = root.clone();
                     self.open_disk_usage(r, true);
@@ -996,20 +1251,95 @@ impl App {
         let desc = Self::describe_targets(&sources);
         let dest = self.cwd.clone();
         let tx = self.tx.clone();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.transfer_cancel = Some(std::sync::Arc::clone(&cancel));
+        let is_move = op == ClipOp::Cut;
+        let title = if is_move {
+            format!("Moving {desc}")
+        } else {
+            format!("Copying {desc}")
+        };
+        let init_prog = TransferProgress {
+            job_title: title.clone(),
+            dest_dir: dest.clone(),
+            current_file: "Preparing...".into(),
+            files_done: 0,
+            files_total: sources.len(),
+            bytes_done: 0,
+            bytes_total: 0,
+            skipped: 0,
+            speed_bps: 0.0,
+            eta_secs: 0,
+            done: false,
+        };
+        self.active_transfer = Some(init_prog.clone());
+        self.modal = Some(Modal::TransferProgress { progress: init_prog });
+
         thread::spawn(move || {
-            let res = match op {
-                ClipOp::Copy => copy_paths(&sources, &dest),
-                ClipOp::Cut => move_paths(&sources, &dest),
-            };
+            let summary = scan_transfer_sources(&sources, TransferFilter::AllFiles);
+            if summary.items.is_empty() {
+                let res = match op {
+                    ClipOp::Copy => copy_paths(&sources, &dest),
+                    ClipOp::Cut => move_paths(&sources, &dest),
+                };
+                let _ = tx.send(BgEvent::TransferUpdate(TransferProgress {
+                    job_title: title,
+                    dest_dir: dest,
+                    current_file: "Done".into(),
+                    files_done: 0,
+                    files_total: 0,
+                    bytes_done: 0,
+                    bytes_total: 0,
+                    skipped: 0,
+                    speed_bps: 0.0,
+                    eta_secs: 0,
+                    done: true,
+                }));
+                match res {
+                    Ok(pairs) => {
+                        let verb = if op == ClipOp::Copy { "Pasted" } else { "Moved" };
+                        let undo = if op == ClipOp::Copy {
+                            UndoOp::Created {
+                                paths: pairs.into_iter().map(|(_, dst)| dst).collect(),
+                            }
+                        } else {
+                            UndoOp::Moved { pairs }
+                        };
+                        let _ = tx.send(BgEvent::PushUndo(undo));
+                        let _ = tx.send(BgEvent::ToastMsg {
+                            message: format!("{verb} {desc}"),
+                            is_error: false,
+                        });
+                        let _ = tx.send(BgEvent::RefreshNeeded);
+                    }
+                    Err(e) => {
+                        let _ = tx.send(BgEvent::ToastMsg { message: e, is_error: true });
+                    }
+                }
+                return;
+            }
+
+            let res = run_transfer_job(
+                title,
+                summary.items,
+                dest,
+                TransferOrg::PreserveTree,
+                is_move,
+                DuplicatePolicy::Rename,
+                cancel,
+                |p| {
+                    let _ = tx.send(BgEvent::TransferUpdate(p));
+                },
+            );
             match res {
-                Ok(pairs) => {
-                    let verb = if op == ClipOp::Copy { "Pasted" } else { "Moved" };
-                    let undo = if op == ClipOp::Copy {
+                Ok((pairs, _skipped)) => {
+                    let verb = if is_move { "Moved" } else { "Copied" };
+                    let undo = if is_move {
+                        UndoOp::Moved { pairs }
+                    } else {
                         UndoOp::Created {
                             paths: pairs.into_iter().map(|(_, dst)| dst).collect(),
                         }
-                    } else {
-                        UndoOp::Moved { pairs }
                     };
                     let _ = tx.send(BgEvent::PushUndo(undo));
                     let _ = tx.send(BgEvent::ToastMsg {
@@ -1025,6 +1355,288 @@ impl App {
         });
         if op == ClipOp::Cut {
             self.clipboard = None;
+        }
+    }
+
+    pub fn tick_drives(&mut self) {
+        if self.last_drive_refresh.elapsed() >= Duration::from_secs(2) {
+            self.refresh_drives(false);
+        }
+    }
+
+    pub fn refresh_drives(&mut self, force: bool) {
+        if !force && self.last_drive_refresh.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_drive_refresh = Instant::now();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let drives = list_removable_drives();
+            let _ = tx.send(BgEvent::DrivesLoaded(drives));
+        });
+    }
+
+    pub fn open_drives_modal(&mut self) {
+        self.drives = list_removable_drives();
+        self.known_drive_keys = self.drives.iter().map(|d| d.unique_key()).collect();
+        self.initial_drives_loaded = true;
+        self.last_drive_refresh = Instant::now();
+        self.modal = Some(Modal::Drives {
+            drives: self.drives.clone(),
+            cursor: 0,
+        });
+    }
+
+    pub fn activate_drive(&mut self, drive: DriveInfo) {
+        self.mount_drive_impl(drive, true, false);
+    }
+
+    pub fn mount_and_transfer_drive(&mut self, drive: DriveInfo) {
+        self.mount_drive_impl(drive, false, true);
+    }
+
+    fn mount_drive_impl(&mut self, drive: DriveInfo, open_after: bool, open_transfer: bool) {
+        let label = drive.display_name();
+        if let Some(mp) = drive.mount_point {
+            if open_transfer {
+                self.open_photo_transfer(Some(vec![mp]), None);
+            } else {
+                self.modal = None;
+                self.change_dir(mp);
+            }
+            return;
+        }
+        let tx = self.tx.clone();
+        if let Some(uri) = drive.uri {
+            self.toast(format!("Mounting {label} (MTP)..."), false);
+            thread::spawn(move || match mount_mtp_drive(&uri) {
+                Ok(mp) => {
+                    let _ = tx.send(BgEvent::DriveMounted {
+                        label,
+                        mount_point: mp,
+                        open_after,
+                        open_transfer,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(BgEvent::ToastMsg { message: e, is_error: true });
+                }
+            });
+            return;
+        }
+        let Some(dev) = drive.dev_path else {
+            self.toast("Cannot mount: no device path or URI", true);
+            return;
+        };
+        self.toast(format!("Mounting {label}..."), false);
+        thread::spawn(move || match mount_drive(&dev) {
+            Ok(mp) => {
+                let _ = tx.send(BgEvent::DriveMounted {
+                    label,
+                    mount_point: mp,
+                    open_after,
+                    open_transfer,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(BgEvent::ToastMsg { message: e, is_error: true });
+            }
+        });
+    }
+
+    pub fn unmount_drive_entry(&mut self, drive: DriveInfo, power_off: bool) {
+        let label = drive.display_name();
+        if let Some(mp) = &drive.mount_point {
+            if self.cwd.starts_with(mp) {
+                let home = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                self.change_dir(home);
+            }
+        }
+        let tx = self.tx.clone();
+        thread::spawn(move || match unmount_drive(&drive, power_off) {
+            Ok(msg) => {
+                let _ = tx.send(BgEvent::ToastMsg { message: msg, is_error: false });
+                let drives = list_removable_drives();
+                let _ = tx.send(BgEvent::DrivesLoaded(drives));
+            }
+            Err(e) => {
+                let _ = tx.send(BgEvent::ToastMsg {
+                    message: format!("{label}: {e}"),
+                    is_error: true,
+                });
+            }
+        });
+    }
+
+    pub fn open_photo_transfer(&mut self, custom_sources: Option<Vec<PathBuf>>, custom_dest: Option<PathBuf>) {
+        let sources = custom_sources.unwrap_or_else(|| {
+            if !self.selected.is_empty() {
+                self.selected.iter().cloned().collect()
+            } else {
+                vec![self.cwd.clone()]
+            }
+        });
+        let source_label = if sources.len() == 1 {
+            sources[0].display().to_string()
+        } else {
+            format!("{} selected items", sources.len())
+        };
+
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let mut dest_candidates: Vec<(String, PathBuf)> = Vec::new();
+        for d in &self.drives {
+            if let Some(mp) = &d.mount_point {
+                let tag = if d.is_mtp { "Phone" } else { "USB" };
+                dest_candidates.push((format!("{tag}: {}", d.display_name()), mp.clone()));
+            }
+        }
+        if home.join("photo").is_dir() {
+            dest_candidates.push(("~/photo".into(), home.join("photo")));
+        }
+        dest_candidates.push(("~/Pictures/Imports".into(), home.join("Pictures").join("Imports")));
+        dest_candidates.push(("~/Pictures".into(), home.join("Pictures")));
+        dest_candidates.push(("~/Videos".into(), home.join("Videos")));
+        if !dest_candidates.iter().any(|(_, p)| *p == self.cwd) {
+            dest_candidates.push(("Current Folder".into(), self.cwd.clone()));
+        }
+        if let Some(cd) = custom_dest {
+            if let Some(pos) = dest_candidates.iter().position(|(_, p)| *p == cd) {
+                dest_candidates.swap(0, pos);
+            } else {
+                dest_candidates.insert(0, ("Custom".into(), cd));
+            }
+        }
+
+        // Smart default destination: if source is on a removable/MTP drive, prefer local ~/photo or ~/Pictures/Imports.
+        // If source is local and a USB drive is mounted, prefer the USB drive.
+        let src_is_external = sources.iter().any(|s| {
+            let p = s.to_string_lossy();
+            p.starts_with("/run/media/") || p.starts_with("/media/") || p.contains("/gvfs/")
+        });
+        let mut dest_idx = 0usize;
+        if src_is_external {
+            if let Some(pos) = dest_candidates.iter().position(|(l, _)| l == "~/photo" || l == "~/Pictures/Imports") {
+                dest_idx = pos;
+            }
+        }
+
+        let filter = TransferFilter::PhotosAndVideos;
+        let modal = Modal::PhotoTransfer {
+            sources: sources.clone(),
+            source_label,
+            dest_candidates,
+            dest_idx,
+            filter,
+            org: TransferOrg::ByDate,
+            is_move: false,
+            dup: DuplicatePolicy::SkipSameSize,
+            row_cursor: 0,
+            scanning: true,
+            items: Vec::new(),
+            total_bytes: 0,
+            photo_count: 0,
+            video_count: 0,
+            other_count: 0,
+        };
+        self.modal = Some(modal);
+        self.spawn_transfer_scan(sources, filter);
+    }
+
+    pub fn spawn_transfer_scan(&self, sources: Vec<PathBuf>, filter: TransferFilter) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let summary = scan_transfer_sources(&sources, filter);
+            let _ = tx.send(BgEvent::TransferScanned { filter, summary });
+        });
+    }
+
+    pub fn start_photo_transfer(&mut self) {
+        let Some(Modal::PhotoTransfer {
+            dest_candidates,
+            dest_idx,
+            org,
+            is_move,
+            dup,
+            scanning,
+            items,
+            total_bytes,
+            ..
+        }) = self.modal.clone()
+        else {
+            return;
+        };
+        if scanning {
+            self.toast("Still scanning source files...", false);
+            return;
+        }
+        if items.is_empty() {
+            self.toast("No matching files found to transfer", true);
+            return;
+        }
+        let Some((dest_label, dest_dir)) = dest_candidates.get(dest_idx).cloned() else {
+            return;
+        };
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.transfer_cancel = Some(std::sync::Arc::clone(&cancel));
+
+        let verb = if is_move { "Moving" } else { "Transferring" };
+        let title = format!("{verb} {} files -> {dest_label}", items.len());
+        let init_prog = TransferProgress {
+            job_title: title.clone(),
+            dest_dir: dest_dir.clone(),
+            current_file: "Starting...".into(),
+            files_done: 0,
+            files_total: items.len(),
+            bytes_done: 0,
+            bytes_total: total_bytes,
+            skipped: 0,
+            speed_bps: 0.0,
+            eta_secs: 0,
+            done: false,
+        };
+        self.active_transfer = Some(init_prog.clone());
+        self.modal = Some(Modal::TransferProgress { progress: init_prog });
+
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = run_transfer_job(title, items, dest_dir, org, is_move, dup, cancel, |p| {
+                let _ = tx.send(BgEvent::TransferUpdate(p));
+            });
+            match res {
+                Ok((pairs, skipped)) => {
+                    let transferred = pairs.len();
+                    let undo = if is_move {
+                        UndoOp::Moved { pairs }
+                    } else {
+                        UndoOp::Created {
+                            paths: pairs.into_iter().map(|(_, dst)| dst).collect(),
+                        }
+                    };
+                    let _ = tx.send(BgEvent::PushUndo(undo));
+                    let _ = tx.send(BgEvent::ToastMsg {
+                        message: if skipped > 0 {
+                            format!("Transferred {transferred} file(s), skipped {skipped} identical")
+                        } else {
+                            format!("Transferred {transferred} file(s)")
+                        },
+                        is_error: false,
+                    });
+                    let _ = tx.send(BgEvent::RefreshNeeded);
+                }
+                Err(e) => {
+                    let _ = tx.send(BgEvent::ToastMsg { message: e, is_error: true });
+                }
+            }
+        });
+    }
+
+    pub fn cancel_transfer(&mut self) {
+        if let Some(flag) = self.transfer_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -1266,6 +1878,8 @@ impl App {
             }
             14 => self.open_disk_usage(cwd, true),
             15 => self.open_trash_bin(),
+            16 => self.open_drives_modal(),
+            17 => self.open_photo_transfer(None, None),
             _ => {}
         }
     }
@@ -1338,6 +1952,16 @@ impl App {
                 Err(e) => self.toast(e, true),
             },
             "du" | "disk" => self.open_disk_usage(self.cwd.clone(), true),
+            "r" | "refresh" | "reload" => self.force_refresh(),
+            "drives" | "usb" | "pendrive" => self.open_drives_modal(),
+            "transfer" | "photos" | "import" => self.open_photo_transfer(None, None),
+            "progress" => {
+                if let Some(p) = self.active_transfer.clone() {
+                    self.modal = Some(Modal::TransferProgress { progress: p });
+                } else {
+                    self.toast("No active file transfer", false);
+                }
+            }
             _ => self.toast(format!("Unknown command: :{cmd}"), true),
         }
     }
@@ -1402,6 +2026,63 @@ impl App {
                 });
             }
             PromptKind::CommandPalette => self.run_command(&input),
+            PromptKind::PhotoTransferDest => {
+                let raw = input.trim();
+                let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+                    let home = std::env::var_os("HOME")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("/"));
+                    home.join(rest)
+                } else {
+                    PathBuf::from(raw)
+                };
+                if let Some(Modal::PhotoTransfer {
+                    sources,
+                    source_label,
+                    mut dest_candidates,
+                    filter,
+                    org,
+                    is_move,
+                    dup,
+                    row_cursor,
+                    scanning,
+                    items,
+                    total_bytes,
+                    photo_count,
+                    video_count,
+                    other_count,
+                    ..
+                }) = self.pending_transfer_draft.take()
+                {
+                    let idx = if !raw.is_empty() {
+                        if let Some(pos) = dest_candidates.iter().position(|(_, p)| *p == expanded) {
+                            pos
+                        } else {
+                            dest_candidates.insert(0, ("Custom".into(), expanded));
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    self.modal = Some(Modal::PhotoTransfer {
+                        sources,
+                        source_label,
+                        dest_candidates,
+                        dest_idx: idx,
+                        filter,
+                        org,
+                        is_move,
+                        dup,
+                        row_cursor,
+                        scanning,
+                        items,
+                        total_bytes,
+                        photo_count,
+                        video_count,
+                        other_count,
+                    });
+                }
+            }
         }
     }
 

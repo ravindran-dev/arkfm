@@ -65,6 +65,13 @@ pub fn handle_key(app: &mut App, ev: KeyEvent) {
         app.undo_last();
         return;
     }
+    if ev.code == KeyCode::F(5)
+        || (ev.code == KeyCode::Char('r') && ev.modifiers == KeyModifiers::CONTROL)
+        || app.config.matches("refresh", ev)
+    {
+        app.force_refresh();
+        return;
+    }
     if ev.code == KeyCode::F(2) || app.config.matches("settings", ev) {
         app.modal = Some(Modal::Settings {
             tab: SettingsTab::Appearance,
@@ -156,6 +163,10 @@ pub fn handle_key(app: &mut App, ev: KeyEvent) {
         });
     } else if app.config.matches("arch_menu", ev) {
         app.modal = Some(Modal::ArchMenu { cursor: 0 });
+    } else if app.config.matches("drives", ev) {
+        app.open_drives_modal();
+    } else if app.config.matches("photo_transfer", ev) {
+        app.open_photo_transfer(None, None);
     } else if app.config.matches("toggle_hidden", ev) {
         app.config.appearance.show_hidden = !app.config.appearance.show_hidden;
         let _ = app.config.save();
@@ -203,6 +214,8 @@ fn handle_modal_key(app: &mut App, modal: Modal, ev: KeyEvent) {
                 if matches!(kind, PromptKind::Filter) {
                     app.filter_query.clear();
                     app.apply_filter();
+                } else if matches!(kind, PromptKind::PhotoTransferDest) {
+                    app.modal = app.pending_transfer_draft.take();
                 }
             }
             KeyCode::Enter => {
@@ -230,11 +243,11 @@ fn handle_modal_key(app: &mut App, modal: Modal, ev: KeyEvent) {
         Modal::ArchMenu { mut cursor } => match ev.code {
             KeyCode::Esc | KeyCode::Char('x') => app.modal = None,
             KeyCode::Down | KeyCode::Char('j') => {
-                cursor = (cursor + 1) % 16;
+                cursor = (cursor + 1) % 18;
                 app.modal = Some(Modal::ArchMenu { cursor });
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                cursor = (cursor + 15) % 16;
+                cursor = (cursor + 17) % 18;
                 app.modal = Some(Modal::ArchMenu { cursor });
             }
             KeyCode::Enter => app.run_arch_action(cursor),
@@ -427,6 +440,299 @@ fn handle_modal_key(app: &mut App, modal: Modal, ev: KeyEvent) {
             KeyCode::Char('E') => app.empty_trash_bin(),
             _ => {}
         },
+        Modal::Drives { drives, mut cursor } => match ev.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('U') => app.modal = None,
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !drives.is_empty() && cursor + 1 < drives.len() {
+                    cursor += 1;
+                }
+                app.modal = Some(Modal::Drives { drives, cursor });
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                cursor = cursor.saturating_sub(1);
+                app.modal = Some(Modal::Drives { drives, cursor });
+            }
+            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Char('m') => {
+                if let Some(d) = drives.get(cursor).cloned() {
+                    app.activate_drive(d);
+                }
+            }
+            KeyCode::Char('u') => {
+                if let Some(d) = drives.get(cursor).cloned() {
+                    app.unmount_drive_entry(d, false);
+                }
+            }
+            KeyCode::Char('e') => {
+                if let Some(d) = drives.get(cursor).cloned() {
+                    app.unmount_drive_entry(d, true);
+                }
+            }
+            KeyCode::Char('r') => {
+                app.open_drives_modal();
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') => {
+                if let Some(d) = drives.get(cursor).cloned() {
+                    app.mount_and_transfer_drive(d);
+                }
+            }
+            _ => {}
+        },
+        Modal::PhotoTransfer {
+            sources,
+            source_label,
+            dest_candidates,
+            mut dest_idx,
+            mut filter,
+            mut org,
+            mut is_move,
+            mut dup,
+            mut row_cursor,
+            mut scanning,
+            mut items,
+            mut total_bytes,
+            mut photo_count,
+            mut video_count,
+            mut other_count,
+        } => match ev.code {
+            KeyCode::Esc | KeyCode::Char('q') => app.modal = None,
+            KeyCode::Down | KeyCode::Char('j') => {
+                row_cursor = (row_cursor + 1) % 6;
+                app.modal = Some(Modal::PhotoTransfer {
+                    sources,
+                    source_label,
+                    dest_candidates,
+                    dest_idx,
+                    filter,
+                    org,
+                    is_move,
+                    dup,
+                    row_cursor,
+                    scanning,
+                    items,
+                    total_bytes,
+                    photo_count,
+                    video_count,
+                    other_count,
+                });
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                row_cursor = (row_cursor + 5) % 6;
+                app.modal = Some(Modal::PhotoTransfer {
+                    sources,
+                    source_label,
+                    dest_candidates,
+                    dest_idx,
+                    filter,
+                    org,
+                    is_move,
+                    dup,
+                    row_cursor,
+                    scanning,
+                    items,
+                    total_bytes,
+                    photo_count,
+                    video_count,
+                    other_count,
+                });
+            }
+            KeyCode::Char('d') => {
+                let cur_dest = dest_candidates
+                    .get(dest_idx)
+                    .map(|(_, p)| p.display().to_string())
+                    .unwrap_or_default();
+                app.pending_transfer_draft = Some(Modal::PhotoTransfer {
+                    sources,
+                    source_label,
+                    dest_candidates,
+                    dest_idx,
+                    filter,
+                    org,
+                    is_move,
+                    dup,
+                    row_cursor,
+                    scanning,
+                    items,
+                    total_bytes,
+                    photo_count,
+                    video_count,
+                    other_count,
+                });
+                app.modal = Some(Modal::Prompt {
+                    kind: PromptKind::PhotoTransferDest,
+                    title: "Custom Destination Folder".to_string(),
+                    input: cur_dest,
+                });
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                match row_cursor {
+                    0 if !dest_candidates.is_empty() => {
+                        dest_idx = (dest_idx + dest_candidates.len() - 1) % dest_candidates.len();
+                    }
+                    1 => {
+                        filter = filter.next().next();
+                        scanning = true;
+                        items.clear();
+                        total_bytes = 0;
+                        photo_count = 0;
+                        video_count = 0;
+                        other_count = 0;
+                        app.spawn_transfer_scan(sources.clone(), filter);
+                    }
+                    2 => {
+                        org = org.next().next().next();
+                    }
+                    3 => is_move = !is_move,
+                    4 => dup = dup.next().next(),
+                    _ => {}
+                }
+                app.modal = Some(Modal::PhotoTransfer {
+                    sources,
+                    source_label,
+                    dest_candidates,
+                    dest_idx,
+                    filter,
+                    org,
+                    is_move,
+                    dup,
+                    row_cursor,
+                    scanning,
+                    items,
+                    total_bytes,
+                    photo_count,
+                    video_count,
+                    other_count,
+                });
+            }
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
+                match row_cursor {
+                    0 if !dest_candidates.is_empty() => {
+                        dest_idx = (dest_idx + 1) % dest_candidates.len();
+                    }
+                    1 => {
+                        filter = filter.next();
+                        scanning = true;
+                        items.clear();
+                        total_bytes = 0;
+                        photo_count = 0;
+                        video_count = 0;
+                        other_count = 0;
+                        app.spawn_transfer_scan(sources.clone(), filter);
+                    }
+                    2 => org = org.next(),
+                    3 => is_move = !is_move,
+                    4 => dup = dup.next(),
+                    5 if ev.code == KeyCode::Char(' ') => {
+                        app.modal = Some(Modal::PhotoTransfer {
+                            sources,
+                            source_label,
+                            dest_candidates,
+                            dest_idx,
+                            filter,
+                            org,
+                            is_move,
+                            dup,
+                            row_cursor,
+                            scanning,
+                            items,
+                            total_bytes,
+                            photo_count,
+                            video_count,
+                            other_count,
+                        });
+                        app.start_photo_transfer();
+                        return;
+                    }
+                    _ => {}
+                }
+                app.modal = Some(Modal::PhotoTransfer {
+                    sources,
+                    source_label,
+                    dest_candidates,
+                    dest_idx,
+                    filter,
+                    org,
+                    is_move,
+                    dup,
+                    row_cursor,
+                    scanning,
+                    items,
+                    total_bytes,
+                    photo_count,
+                    video_count,
+                    other_count,
+                });
+            }
+            KeyCode::Enter => {
+                if row_cursor == 5 {
+                    app.modal = Some(Modal::PhotoTransfer {
+                        sources,
+                        source_label,
+                        dest_candidates,
+                        dest_idx,
+                        filter,
+                        org,
+                        is_move,
+                        dup,
+                        row_cursor,
+                        scanning,
+                        items,
+                        total_bytes,
+                        photo_count,
+                        video_count,
+                        other_count,
+                    });
+                    app.start_photo_transfer();
+                } else {
+                    match row_cursor {
+                        0 if !dest_candidates.is_empty() => {
+                            dest_idx = (dest_idx + 1) % dest_candidates.len();
+                        }
+                        1 => {
+                            filter = filter.next();
+                            scanning = true;
+                            items.clear();
+                            total_bytes = 0;
+                            photo_count = 0;
+                            video_count = 0;
+                            other_count = 0;
+                            app.spawn_transfer_scan(sources.clone(), filter);
+                        }
+                        2 => org = org.next(),
+                        3 => is_move = !is_move,
+                        4 => dup = dup.next(),
+                        _ => {}
+                    }
+                    app.modal = Some(Modal::PhotoTransfer {
+                        sources,
+                        source_label,
+                        dest_candidates,
+                        dest_idx,
+                        filter,
+                        org,
+                        is_move,
+                        dup,
+                        row_cursor,
+                        scanning,
+                        items,
+                        total_bytes,
+                        photo_count,
+                        video_count,
+                        other_count,
+                    });
+                }
+            }
+            _ => {}
+        },
+        Modal::TransferProgress { .. } => match ev.code {
+            KeyCode::Char('b') => {
+                app.modal = None;
+                app.toast("Transfer running in background (:progress to view)", false);
+            }
+            KeyCode::Esc | KeyCode::Char('c') => {
+                app.cancel_transfer();
+            }
+            _ => {}
+        },
         Modal::ImageViewer { path, dims, dims_px, rows, png, mut zoom, mut slideshow, last_slide } => match ev.code {
             KeyCode::Esc | KeyCode::Char('q') => app.modal = None,
             KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('n') | KeyCode::Char(' ') => {
@@ -522,6 +828,9 @@ pub fn handle_mouse(app: &mut App, ev: MouseEvent) {
                         "help" => app.modal = Some(Modal::Help { query: String::new(), scroll: 0 }),
                         "settings" => app.modal = Some(Modal::Settings { tab: SettingsTab::Appearance, cursor: 0, rebinding: false }),
                         "arch" => app.modal = Some(Modal::ArchMenu { cursor: 0 }),
+                        "drives" => app.open_drives_modal(),
+                        "photo_transfer" => app.open_photo_transfer(None, None),
+                        "refresh" => app.force_refresh(),
                         "bookmarks" => app.left_show_bookmarks = !app.left_show_bookmarks,
                         "filter" => app.modal = Some(Modal::Prompt {
                             kind: PromptKind::Filter,
@@ -535,6 +844,11 @@ pub fn handle_mouse(app: &mut App, ev: MouseEvent) {
                             let _ = app.config.save();
                             app.reload_dir();
                         }
+                        "transfer" => {
+                            if let Some(p) = app.active_transfer.clone() {
+                                app.modal = Some(Modal::TransferProgress { progress: p });
+                            }
+                        }
                         _ => {}
                     }
                     return;
@@ -546,6 +860,11 @@ pub fn handle_mouse(app: &mut App, ev: MouseEvent) {
                 if app.left_show_bookmarks {
                     if let Some((_, p)) = app.bookmarks.get(rel).cloned() {
                         app.change_dir(p);
+                    } else if !app.drives.is_empty() && rel > app.bookmarks.len() {
+                        let d_idx = rel - app.bookmarks.len() - 1;
+                        if let Some(d) = app.drives.get(d_idx).cloned() {
+                            app.activate_drive(d);
+                        }
                     }
                 } else if let Some(e) = app.left_entries.get(rel).cloned() {
                     if e.is_dir {

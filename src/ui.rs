@@ -154,7 +154,8 @@ fn draw_panes(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
 
     let nerd = app.config.appearance.nerd_icons;
     let left_items: Vec<ListItem> = if app.left_show_bookmarks {
-        app.bookmarks
+        let mut list: Vec<ListItem> = app
+            .bookmarks
             .iter()
             .map(|(lbl, p)| {
                 let active = *p == app.cwd;
@@ -164,7 +165,7 @@ fn draw_panes(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
                     "Documents" => "󰈙 ",
                     "Downloads" => "󰉍 ",
                     "Music" => "󱍙 ",
-                    "Pictures" => "󰉏 ",
+                    "Pictures" | "Photo" => "󰉏 ",
                     "Videos" => "󰕧 ",
                     _ => " ",
                 };
@@ -183,7 +184,51 @@ fn draw_panes(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
                     Span::styled(lbl.clone(), txt_st),
                 ]))
             })
-            .collect()
+            .collect();
+        if !app.drives.is_empty() {
+            list.push(ListItem::new(Line::from(Span::styled(
+                " ── Devices ──",
+                Style::default().fg(theme.fg_secondary).add_modifier(Modifier::BOLD),
+            ))));
+            for d in &app.drives {
+                let mounted = d.mount_point.is_some();
+                let active = d
+                    .mount_point
+                    .as_ref()
+                    .map(|mp| app.cwd == *mp || app.cwd.starts_with(mp))
+                    .unwrap_or(false);
+                let icon = if d.is_mtp {
+                    if nerd { "󰄜 " } else { "[M] " }
+                } else if mounted {
+                    if nerd { "󰕓 " } else { "[U] " }
+                } else if nerd {
+                    "󰋊 "
+                } else {
+                    "[ ] "
+                };
+                let icon_col = if active {
+                    theme.icon_selected
+                } else if mounted {
+                    theme.status_enabled
+                } else {
+                    theme.fg_secondary
+                };
+                let name = d.display_name();
+                let suffix = if mounted { "" } else { " (unmounted)" };
+                let txt_st = if active {
+                    theme.row_selected()
+                } else if mounted {
+                    Style::default().fg(theme.fg_primary)
+                } else {
+                    Style::default().fg(theme.fg_secondary)
+                };
+                list.push(ListItem::new(Line::from(vec![
+                    Span::styled(format!(" {icon}"), Style::default().fg(icon_col)),
+                    Span::styled(format!("{name}{suffix}"), txt_st),
+                ])));
+            }
+        }
+        list
     } else {
         app.left_entries
             .iter()
@@ -431,8 +476,11 @@ fn draw_panes(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
 fn draw_footer(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     app.hitboxes.footer_actions.clear();
 
-    let hints: [(&str, &str, &'static str); 5] = [
+    let hints: [(&str, &str, &'static str); 8] = [
         ("Space", "Select", "select"),
+        ("r", "Refresh", "refresh"),
+        ("U", "Drives", "drives"),
+        ("P", "Transfer", "photo_transfer"),
         ("F2", "Settings", "settings"),
         ("?", "Help", "help"),
         ("/", "Filter", "filter"),
@@ -470,6 +518,27 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
             format!("{tag}:{} ", v.len()),
             Style::default().fg(theme.syntax_keyword).bg(theme.bg_header_bar),
         ));
+    }
+    if let Some(tr) = &app.active_transfer {
+        let pct = if tr.bytes_total > 0 {
+            (tr.bytes_done as f64 / tr.bytes_total as f64) * 100.0
+        } else {
+            0.0
+        };
+        let pill = format!(" ⇄ {:.0}% ({}/s) ", pct.min(100.0), crate::fs_ops::format_bytes(tr.speed_bps as u64));
+        let w = pill.chars().count() as u16;
+        if x + w + 12 < area.x + area.width {
+            app.hitboxes
+                .footer_actions
+                .push((Rect::new(x, area.y, w, 1), "transfer"));
+            left_spans.push(Span::styled(
+                pill,
+                Style::default()
+                    .fg(theme.status_enabled)
+                    .bg(theme.bg_header_bar)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
     }
 
     let quit_pill = " q ";
@@ -580,7 +649,7 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &mut App, modal: &Modal, theme: &T
         Modal::ArchMenu { cursor } => {
             let max_right = app.hitboxes.right_area.x.saturating_sub(2).max(44);
             let w = max_right.min(54);
-            let h = 18u16.min(area.height.saturating_sub(4));
+            let h = 20u16.min(area.height.saturating_sub(4));
             let x = max_right.saturating_sub(w) / 2 + 1;
             let y = (area.height.saturating_sub(h)) / 2;
             let box_area = Rect::new(x, y, w, h);
@@ -602,6 +671,8 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &mut App, modal: &Modal, theme: &T
                 "Open in Browser / Default App (xdg-open)",
                 "Disk Usage Monitor (folders & files) [u]",
                 "Trash Bin (view & restore) [t]",
+                "Pendrives & Removable Drives [U]",
+                "Photo & Data Transfer [P]",
             ];
             let items: Vec<ListItem> = opts
                 .iter()
@@ -998,6 +1069,298 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &mut App, modal: &Modal, theme: &T
                     Style::default().fg(theme.fg_secondary).bg(theme.bg_modal),
                 ))),
                 chunks[2],
+            );
+        }
+        Modal::Drives { drives, cursor } => {
+            let box_area = centered_rect(80, 62, area);
+            let title = format!("Pendrives & Removable Drives ({} detected)", drives.len());
+            let inner = render_modal_frame(f, box_area, &title, false, theme.border_modal, theme);
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(1),
+                    Constraint::Min(0),
+                    Constraint::Length(1),
+                ])
+                .split(inner);
+
+            let hdr_w = chunks[0].width as usize;
+            let lbl_w = (hdr_w / 4).max(16);
+            let mp_w = hdr_w.saturating_sub(lbl_w + 32).max(16);
+            let hdr = format!(
+                " {:<lbl_w$} {:<12} {:>9}  {:<mp_w$}",
+                "DRIVE / LABEL", "DEV / FS", "SIZE", "MOUNT POINT",
+                lbl_w = lbl_w,
+                mp_w = mp_w
+            );
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    hdr,
+                    Style::default().fg(theme.fg_secondary).bg(theme.bg_modal).add_modifier(Modifier::BOLD),
+                ))),
+                chunks[0],
+            );
+
+            if drives.is_empty() {
+                f.render_widget(
+                    Paragraph::new(vec![
+                        Line::from(""),
+                        Line::from(Span::styled(
+                            "  No pendrives, SD cards, or removable USB/MTP folders detected.",
+                            Style::default().fg(theme.fg_secondary).bg(theme.bg_modal),
+                        )),
+                        Line::from(Span::styled(
+                            "  Insert a USB drive or connect your phone and press [r] to refresh.",
+                            Style::default().fg(theme.fg_secondary).bg(theme.bg_modal),
+                        )),
+                    ]),
+                    chunks[1],
+                );
+            } else {
+                let vis_h = chunks[1].height.max(1) as usize;
+                let offset = if *cursor >= vis_h { *cursor - vis_h + 1 } else { 0 };
+                let nerd = app.config.appearance.nerd_icons;
+                let rows: Vec<ListItem> = drives
+                    .iter()
+                    .enumerate()
+                    .skip(offset)
+                    .take(vis_h)
+                    .map(|(i, d)| {
+                        let mounted = d.mount_point.is_some();
+                        let st = if i == *cursor {
+                            theme.row_selected()
+                        } else if mounted {
+                            Style::default().fg(theme.status_enabled).bg(theme.bg_modal)
+                        } else {
+                            Style::default().fg(theme.fg_primary).bg(theme.bg_modal)
+                        };
+                        let icon = if d.is_mtp {
+                            if nerd { "󰄜 " } else { "[M] " }
+                        } else if mounted {
+                            if nerd { "󰕓 " } else { "[U] " }
+                        } else if nerd {
+                            "󰋊 "
+                        } else {
+                            "[ ] "
+                        };
+                        let mut lbl = format!("{icon}{}", d.display_name());
+                        if lbl.chars().count() > lbl_w {
+                            lbl = lbl.chars().take(lbl_w.saturating_sub(1)).collect::<String>() + "…";
+                        }
+                        let dev_fs = format!("{}·{}", d.name, d.fstype);
+                        let sz = if d.size_bytes > 0 {
+                            crate::fs_ops::format_bytes(d.size_bytes)
+                        } else {
+                            "—".into()
+                        };
+                        let mut mp = d
+                            .mount_point
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "(unmounted · Enter to mount)".into());
+                        if mp.chars().count() > mp_w {
+                            let skip = mp.chars().count().saturating_sub(mp_w.saturating_sub(1));
+                            mp = "…".to_string() + &mp.chars().skip(skip).collect::<String>();
+                        }
+                        let line = format!(
+                            " {:<lbl_w$} {:<12} {:>9}  {:<mp_w$}",
+                            lbl, dev_fs, sz, mp,
+                            lbl_w = lbl_w,
+                            mp_w = mp_w
+                        );
+                        ListItem::new(Line::from(Span::styled(line, st)))
+                    })
+                    .collect();
+                f.render_widget(List::new(rows).style(Style::default().bg(theme.bg_modal)), chunks[1]);
+            }
+
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    " Enter open/mount · p transfer photos · u unmount · e eject · r refresh · Esc close",
+                    Style::default().fg(theme.fg_secondary).bg(theme.bg_modal),
+                ))),
+                chunks[2],
+            );
+        }
+        Modal::PhotoTransfer {
+            source_label,
+            dest_candidates,
+            dest_idx,
+            filter,
+            org,
+            is_move,
+            dup,
+            row_cursor,
+            scanning,
+            items,
+            total_bytes,
+            photo_count,
+            video_count,
+            other_count,
+            ..
+        } => {
+            let box_area = centered_rect(76, 62, area);
+            let inner = render_modal_frame(f, box_area, "Photo & Data Transfer [P]", false, theme.border_modal, theme);
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(4),
+                    Constraint::Min(7),
+                    Constraint::Length(2),
+                ])
+                .split(inner);
+
+            let scan_line = if *scanning {
+                "  Scanning source files...".to_string()
+            } else {
+                let sz = crate::fs_ops::format_bytes(*total_bytes);
+                if *other_count > 0 {
+                    format!(
+                        "  Ready: {} files ({photo_count} photos, {video_count} videos, {other_count} other) · {sz}",
+                        items.len()
+                    )
+                } else {
+                    format!(
+                        "  Ready: {} media files ({photo_count} photos, {video_count} videos) · {sz}",
+                        items.len()
+                    )
+                }
+            };
+            f.render_widget(
+                Paragraph::new(vec![
+                    Line::from(""),
+                    Line::from(vec![
+                        Span::styled("  Source: ", Style::default().fg(theme.icon_folder).add_modifier(Modifier::BOLD)),
+                        Span::styled(source_label, Style::default().fg(theme.fg_primary)),
+                    ]),
+                    Line::from(Span::styled(
+                        scan_line,
+                        Style::default().fg(if *scanning { theme.warn } else { theme.status_enabled }),
+                    )),
+                ])
+                .style(Style::default().bg(theme.bg_modal)),
+                chunks[0],
+            );
+
+            let dest_disp = dest_candidates
+                .get(*dest_idx)
+                .map(|(lbl, p)| format!("◀ [{lbl}] {} ▶", p.display()))
+                .unwrap_or_else(|| "(none)".into());
+            let mode_disp = if *is_move {
+                "◀ Move (remove from source) ▶"
+            } else {
+                "◀ Copy (keep source safe) ▶"
+            };
+            let rows_data = [
+                ("Destination Folder", dest_disp),
+                ("File Filter", format!("◀ {} ▶", filter.label())),
+                ("Folder Layout", format!("◀ {} ▶", org.label())),
+                ("Operation Mode", mode_disp.to_string()),
+                ("Duplicates", format!("◀ {} ▶", dup.label())),
+                (
+                    "Start Transfer",
+                    if *scanning {
+                        "[ Scanning... ]".to_string()
+                    } else {
+                        format!("[ ▶ Start Transfer ({} files) ]", items.len())
+                    },
+                ),
+            ];
+            let list_items: Vec<ListItem> = rows_data
+                .iter()
+                .enumerate()
+                .map(|(i, (k, v))| {
+                    let sel = i == *row_cursor;
+                    let st = if sel {
+                        theme.row_selected()
+                    } else if i == 5 {
+                        Style::default().fg(theme.status_enabled).bg(theme.bg_modal).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(theme.fg_primary).bg(theme.bg_modal)
+                    };
+                    ListItem::new(Line::from(vec![
+                        Span::styled(format!("  {k:<20} "), st),
+                        Span::styled(v.clone(), st),
+                    ]))
+                })
+                .collect();
+            f.render_widget(List::new(list_items).style(Style::default().bg(theme.bg_modal)), chunks[1]);
+
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    " j/k row · ←/→/Space cycle · d custom path · Enter start · Esc close",
+                    Style::default().fg(theme.fg_secondary).bg(theme.bg_modal),
+                )))
+                .style(Style::default().bg(theme.bg_modal)),
+                chunks[2],
+            );
+        }
+        Modal::TransferProgress { progress } => {
+            let w = area.width.min(68).max(40);
+            let h = 11u16.min(area.height.saturating_sub(2));
+            let x = (area.width.saturating_sub(w)) / 2;
+            let y = (area.height.saturating_sub(h)) / 2;
+            let box_area = Rect::new(x, y, w, h);
+            let inner = render_modal_frame(f, box_area, &progress.job_title, false, theme.icon_selected, theme);
+
+            let pct = if progress.bytes_total > 0 {
+                (progress.bytes_done as f64 / progress.bytes_total as f64).clamp(0.0, 1.0)
+            } else if progress.files_total > 0 {
+                (progress.files_done as f64 / progress.files_total as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let bar_w = (inner.width as usize).saturating_sub(12).max(10);
+            let filled = ((bar_w as f64) * pct).round() as usize;
+            let bar = format!(
+                " [{}{}] {:>5.1}%",
+                "█".repeat(filled),
+                "─".repeat(bar_w.saturating_sub(filled)),
+                pct * 100.0
+            );
+
+            let done_sz = crate::fs_ops::format_bytes(progress.bytes_done);
+            let tot_sz = crate::fs_ops::format_bytes(progress.bytes_total);
+            let spd = crate::fs_ops::format_bytes(progress.speed_bps as u64);
+            let eta = if progress.eta_secs > 0 {
+                format!("~{}s", progress.eta_secs)
+            } else {
+                "—".into()
+            };
+            let skip_str = if progress.skipped > 0 {
+                format!("  ·  Skipped: {}", progress.skipped)
+            } else {
+                String::new()
+            };
+
+            let lines = vec![
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled(" File: ", Style::default().fg(theme.fg_secondary)),
+                    Span::styled(&progress.current_file, Style::default().fg(theme.fg_primary).add_modifier(Modifier::BOLD)),
+                ]),
+                Line::from(vec![
+                    Span::styled(" Dest: ", Style::default().fg(theme.fg_secondary)),
+                    Span::styled(progress.dest_dir.display().to_string(), Style::default().fg(theme.fg_secondary)),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(bar, Style::default().fg(theme.icon_selected).add_modifier(Modifier::BOLD))),
+                Line::from(Span::styled(
+                    format!(
+                        " {done_sz} / {tot_sz}  ·  {}/{} files  ·  {spd}/s  ·  ETA {eta}{skip_str}",
+                        progress.files_done, progress.files_total
+                    ),
+                    Style::default().fg(theme.fg_primary),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    " [b] Run in background    [Esc / c] Cancel transfer",
+                    Style::default().fg(theme.fg_secondary),
+                )),
+            ];
+            f.render_widget(
+                Paragraph::new(lines).style(Style::default().bg(theme.bg_modal)).wrap(Wrap { trim: true }),
+                inner,
             );
         }
         Modal::ImageViewer { path, dims, dims_px, rows, png, zoom, slideshow, .. } => {

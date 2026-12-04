@@ -272,7 +272,7 @@ impl Theme {
             "Documents" => self.syntax_type,
             "Downloads" => self.exec_color,
             "Music" => self.icon_media,
-            "Pictures" => self.error,
+            "Pictures" | "Photo" => self.error,
             "Videos" => self.warn,
             _ => self.icon_folder,
         }

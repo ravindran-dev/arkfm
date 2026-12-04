@@ -550,7 +550,18 @@ pub fn is_video_file(path: &Path) -> bool {
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     matches!(
         ext.as_str(),
-        "mp4" | "mkv" | "webm" | "avi" | "mov" | "flv" | "m4v" | "ts" | "mpg" | "mpeg" | "wmv"
+        "mp4" | "mkv" | "webm" | "avi" | "mov" | "flv" | "m4v" | "ts" | "mpg" | "mpeg" | "wmv" | "3gp" | "mts"
+    )
+}
+
+pub fn is_photo_file(path: &Path) -> bool {
+    if is_image_file(path) {
+        return true;
+    }
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "heic" | "heif" | "raw" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "orf" | "rw2" | "raf" | "srw" | "tif"
     )
 }
 
@@ -913,5 +924,1007 @@ pub fn copy_to_system_clipboard(paths: &[PathBuf]) {
             use std::io::Write;
             let _ = stdin.write_all(uris.as_bytes());
         }
+    }
+}
+
+// =========================================================================
+// Pendrives, Removable Drives & MTP Folder Discovery
+// =========================================================================
+
+#[derive(Debug, Clone)]
+pub struct DriveInfo {
+    pub name: String,
+    pub label: String,
+    pub dev_path: Option<PathBuf>,
+    pub pk_dev_path: Option<PathBuf>,
+    pub mount_point: Option<PathBuf>,
+    pub uri: Option<String>,
+    pub fstype: String,
+    pub size_bytes: u64,
+    pub is_mtp: bool,
+    pub model: String,
+}
+
+impl DriveInfo {
+    pub fn display_name(&self) -> String {
+        if !self.label.is_empty() {
+            self.label.clone()
+        } else if let Some(mp) = &self.mount_point {
+            mp.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| self.name.clone())
+        } else if !self.model.is_empty() {
+            format!("{} ({})", self.model, self.name)
+        } else {
+            self.name.clone()
+        }
+    }
+
+    pub fn unique_key(&self) -> String {
+        if let Some(u) = &self.uri {
+            u.clone()
+        } else if let Some(d) = &self.dev_path {
+            d.display().to_string()
+        } else if let Some(m) = &self.mount_point {
+            m.display().to_string()
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+fn parse_lsblk_pairs(line: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'=' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key = line[key_start..i].to_string();
+        i += 1; // '='
+        if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let mut val = String::new();
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    val.push(bytes[i + 1] as char);
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    val.push(bytes[i] as char);
+                    i += 1;
+                }
+            }
+            map.insert(key, val);
+        } else {
+            let val_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            map.insert(key, line[val_start..i].to_string());
+        }
+    }
+    map
+}
+
+fn is_system_mount(mp: &str) -> bool {
+    matches!(
+        mp,
+        "/" | "/boot" | "/boot/efi" | "/home" | "/var" | "/usr" | "/etc" | "[SWAP]"
+    )
+}
+
+pub fn list_removable_drives() -> Vec<DriveInfo> {
+    use std::collections::{HashMap, HashSet};
+
+    let mut drives = Vec::new();
+    let mut seen_mounts: HashSet<PathBuf> = HashSet::new();
+
+    if let Ok(out) = Command::new("lsblk")
+        .args(["-P", "-b", "-o", "NAME,PKNAME,PATH,LABEL,SIZE,RM,HOTPLUG,MOUNTPOINT,FSTYPE,TRAN,MODEL"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let rows: Vec<HashMap<String, String>> = text
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(parse_lsblk_pairs)
+                .collect();
+
+            let mut disk_meta: HashMap<String, (String, bool, String)> = HashMap::new();
+            let mut sys_disks: HashSet<String> = HashSet::new();
+
+            for r in &rows {
+                let name = r.get("NAME").cloned().unwrap_or_default();
+                let pk = r.get("PKNAME").cloned().unwrap_or_default();
+                let mp = r.get("MOUNTPOINT").cloned().unwrap_or_default();
+                if pk.is_empty() && !name.is_empty() {
+                    let tran = r.get("TRAN").cloned().unwrap_or_default();
+                    let rm = r.get("RM").map(|v| v == "1").unwrap_or(false);
+                    let model = r.get("MODEL").cloned().unwrap_or_default().trim().to_string();
+                    disk_meta.insert(name.clone(), (tran, rm, model));
+                }
+                if is_system_mount(&mp) {
+                    if !pk.is_empty() {
+                        sys_disks.insert(pk);
+                    } else if !name.is_empty() {
+                        sys_disks.insert(name);
+                    }
+                }
+            }
+
+            for r in &rows {
+                let name = r.get("NAME").cloned().unwrap_or_default();
+                let pk = r.get("PKNAME").cloned().unwrap_or_default();
+                let path_s = r.get("PATH").cloned().unwrap_or_default();
+                let label = r.get("LABEL").cloned().unwrap_or_default().trim().to_string();
+                let size_bytes = r.get("SIZE").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                let rm = r.get("RM").map(|v| v == "1").unwrap_or(false);
+                let hotplug = r.get("HOTPLUG").map(|v| v == "1").unwrap_or(false);
+                let mp_s = r.get("MOUNTPOINT").cloned().unwrap_or_default();
+                let fstype = r.get("FSTYPE").cloned().unwrap_or_default();
+                let own_tran = r.get("TRAN").cloned().unwrap_or_default();
+
+                if fstype.is_empty() || fstype == "swap" || is_system_mount(&mp_s) {
+                    continue;
+                }
+
+                let (parent_tran, parent_rm, parent_model) = if !pk.is_empty() {
+                    disk_meta.get(&pk).cloned().unwrap_or_default()
+                } else {
+                    (
+                        own_tran.clone(),
+                        rm,
+                        r.get("MODEL").cloned().unwrap_or_default().trim().to_string(),
+                    )
+                };
+
+                let is_media_mount = mp_s.starts_with("/run/media/")
+                    || mp_s.starts_with("/media/")
+                    || mp_s.starts_with("/mnt/");
+                let on_sys_disk = (!pk.is_empty() && sys_disks.contains(&pk)) || sys_disks.contains(&name);
+                let is_usb = parent_tran == "usb" || own_tran == "usb";
+                let is_removable = rm || parent_rm || hotplug || is_usb;
+
+                // Never expose partitions on the active OS disk (e.g. USB SSD hosting / and /home)
+                // unless explicitly mounted under /run/media, /media, or /mnt.
+                if on_sys_disk && !is_media_mount {
+                    continue;
+                }
+                // Skip internal fixed NVMe/SATA partitions unless explicitly mounted in media/mnt.
+                if !is_removable && !is_media_mount {
+                    continue;
+                }
+                // Skip tiny EFI/reserved partitions on unmounted drives.
+                if mp_s.is_empty() && size_bytes < 32 * 1024 * 1024 {
+                    continue;
+                }
+
+                let mount_point = if mp_s.is_empty() {
+                    None
+                } else {
+                    let p = PathBuf::from(&mp_s);
+                    seen_mounts.insert(p.clone());
+                    Some(p)
+                };
+                let pk_dev_path = if !pk.is_empty() {
+                    Some(PathBuf::from(format!("/dev/{pk}")))
+                } else {
+                    None
+                };
+
+                drives.push(DriveInfo {
+                    name,
+                    label,
+                    dev_path: Some(PathBuf::from(path_s)),
+                    pk_dev_path,
+                    mount_point,
+                    uri: None,
+                    fstype,
+                    size_bytes,
+                    is_mtp: false,
+                    model: parent_model,
+                });
+            }
+        }
+    }
+
+    let user = std::env::var("USER").unwrap_or_default();
+    let uid = unsafe { libc::getuid() };
+    let gvfs_root = PathBuf::from(format!("/run/user/{uid}/gvfs"));
+
+    // Parse GIO volumes for unmounted/mounted MTP & PTP phones (e.g., Android CPH2603)
+    if command_exists("gio") {
+        if let Ok(out) = Command::new("gio").args(["mount", "-li"]).output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for d in parse_gio_mtp_volumes(&text, &gvfs_root) {
+                    if let Some(mp) = &d.mount_point {
+                        seen_mounts.insert(mp.clone());
+                    }
+                    drives.push(d);
+                }
+            }
+        }
+    }
+
+    // Also include GVFS / MTP mounts already mounted and any folders under /run/media/$USER, /media, /mnt
+    let scan_roots = [
+        (PathBuf::from(format!("/run/media/{user}")), false),
+        (PathBuf::from("/media"), false),
+        (PathBuf::from("/mnt"), false),
+        (gvfs_root, true),
+    ];
+
+    for (root, is_mtp) in scan_roots {
+        if let Ok(rd) = fs::read_dir(&root) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if !p.is_dir() || seen_mounts.contains(&p) {
+                    continue;
+                }
+                seen_mounts.insert(p.clone());
+                let raw_name = ent.file_name().to_string_lossy().into_owned();
+                let label = if is_mtp && raw_name.starts_with("mtp:") {
+                    format!("Phone ({})", raw_name.trim_start_matches("mtp:host="))
+                } else {
+                    raw_name.clone()
+                };
+                let size_bytes = disk_usage(&p).map(|(_, tot)| tot).unwrap_or(0);
+                drives.push(DriveInfo {
+                    name: raw_name,
+                    label,
+                    dev_path: None,
+                    pk_dev_path: None,
+                    mount_point: Some(p),
+                    uri: None,
+                    fstype: if is_mtp { "mtp".into() } else { "mount".into() },
+                    size_bytes,
+                    is_mtp,
+                    model: String::new(),
+                });
+            }
+        }
+    }
+
+    drives.sort_by(|a, b| {
+        b.mount_point
+            .is_some()
+            .cmp(&a.mount_point.is_some())
+            .then_with(|| a.display_name().to_lowercase().cmp(&b.display_name().to_lowercase()))
+    });
+    drives
+}
+
+fn gvfs_dir_from_uri(uri: &str) -> Option<String> {
+    let (scheme, rest) = uri.split_once("://")?;
+    let host = rest.trim_matches('/');
+    if host.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}:host={host}"))
+}
+
+fn parse_gio_mtp_volumes(text: &str, gvfs_root: &Path) -> Vec<DriveInfo> {
+    let mut out = Vec::new();
+    let mut cur_name = String::new();
+    let mut cur_type = String::new();
+    let mut cur_uri: Option<String> = None;
+
+    let flush = |name: &str, typ: &str, uri: &Option<String>, out: &mut Vec<DriveInfo>| {
+        let Some(u) = uri else { return };
+        let is_phone = u.starts_with("mtp://")
+            || u.starts_with("gphoto2://")
+            || typ.contains("MTP")
+            || typ.contains("GPhoto2");
+        if !is_phone {
+            return;
+        }
+        let scheme = u.split("://").next().unwrap_or("mtp").to_string();
+        let mount_point = gvfs_dir_from_uri(u)
+            .map(|dir| gvfs_root.join(dir))
+            .filter(|p| p.is_dir());
+        let size_bytes = mount_point
+            .as_ref()
+            .and_then(|p| disk_usage(p))
+            .map(|(_, tot)| tot)
+            .unwrap_or(0);
+        let label = if name.trim().is_empty() {
+            "Phone".to_string()
+        } else {
+            name.trim().to_string()
+        };
+        out.push(DriveInfo {
+            name: label.clone(),
+            label,
+            dev_path: None,
+            pk_dev_path: None,
+            mount_point,
+            uri: Some(u.clone()),
+            fstype: scheme,
+            size_bytes,
+            is_mtp: true,
+            model: "Phone".into(),
+        });
+    };
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("Volume(") {
+            flush(&cur_name, &cur_type, &cur_uri, &mut out);
+            cur_name = rest
+                .split_once("):")
+                .map(|(_, r)| r.trim().to_string())
+                .unwrap_or_default();
+            cur_type.clear();
+            cur_uri = None;
+        } else if line.starts_with("Drive(") {
+            flush(&cur_name, &cur_type, &cur_uri, &mut out);
+            cur_name.clear();
+            cur_type.clear();
+            cur_uri = None;
+        } else if let Some(t) = line.strip_prefix("Type:") {
+            if cur_type.is_empty() {
+                cur_type = t.trim().to_string();
+            }
+        } else if let Some(u) = line.strip_prefix("activation_root=") {
+            cur_uri = Some(u.trim().to_string());
+        }
+    }
+    flush(&cur_name, &cur_type, &cur_uri, &mut out);
+    out
+}
+
+pub fn mount_mtp_drive(uri: &str) -> Result<PathBuf, String> {
+    let out = Command::new("gio")
+        .args(["mount", uri])
+        .output()
+        .map_err(|e| format!("gio mount failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "Phone mount failed — unlock phone and choose 'File Transfer'".into()
+        } else {
+            format!("{err} (unlock phone & choose 'File Transfer')")
+        });
+    }
+    let uid = unsafe { libc::getuid() };
+    let gvfs_root = PathBuf::from(format!("/run/user/{uid}/gvfs"));
+    let expected = gvfs_dir_from_uri(uri).map(|d| gvfs_root.join(d));
+    for _ in 0..15 {
+        if let Some(ref p) = expected {
+            if p.is_dir() {
+                return Ok(p.clone());
+            }
+        }
+        if let Ok(rd) = fs::read_dir(&gvfs_root) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    let nm = ent.file_name().to_string_lossy().into_owned();
+                    if nm.starts_with("mtp:") || nm.starts_with("gphoto2:") {
+                        return Ok(p);
+                    }
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Err("Mounted phone, but GVFS folder did not appear in /run/user/gvfs".into())
+}
+
+pub fn mount_drive(dev_path: &Path) -> Result<PathBuf, String> {
+    let out = Command::new("udisksctl")
+        .args(["mount", "--no-user-interaction", "-b"])
+        .arg(dev_path)
+        .output()
+        .map_err(|e| format!("udisksctl failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "Mount failed".into()
+        } else {
+            err
+        });
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if let Some(idx) = stdout.find(" at ") {
+        let mp = stdout[idx + 4..].trim().trim_end_matches('.');
+        if !mp.is_empty() {
+            return Ok(PathBuf::from(mp));
+        }
+    }
+    for d in list_removable_drives() {
+        if d.dev_path.as_deref() == Some(dev_path) {
+            if let Some(mp) = d.mount_point {
+                return Ok(mp);
+            }
+        }
+    }
+    Err("Mounted drive, but mountpoint was not reported".into())
+}
+
+pub fn unmount_drive(drive: &DriveInfo, power_off: bool) -> Result<String, String> {
+    if let Some(dev) = &drive.dev_path {
+        if drive.mount_point.is_some() {
+            let out = Command::new("udisksctl")
+                .args(["unmount", "--no-user-interaction", "-b"])
+                .arg(dev)
+                .output()
+                .map_err(|e| format!("udisksctl failed: {e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(if err.is_empty() {
+                    "Unmount failed (drive busy?)".into()
+                } else {
+                    err
+                });
+            }
+        }
+        if power_off {
+            let target = drive.pk_dev_path.as_deref().unwrap_or(dev.as_path());
+            let po = Command::new("udisksctl")
+                .args(["power-off", "--no-user-interaction", "-b"])
+                .arg(target)
+                .output();
+            if let Ok(res) = po {
+                if !res.status.success() {
+                    let err = String::from_utf8_lossy(&res.stderr).trim().to_string();
+                    return Ok(format!(
+                        "Unmounted {} (power-off note: {})",
+                        drive.display_name(),
+                        err
+                    ));
+                }
+            }
+            return Ok(format!("Safely ejected {}", drive.display_name()));
+        }
+        return Ok(format!("Unmounted {}", drive.display_name()));
+    }
+    if let Some(uri) = &drive.uri {
+        if command_exists("gio") {
+            let out = Command::new("gio")
+                .args(["mount", "-u", uri])
+                .output()
+                .map_err(|e| format!("gio unmount failed: {e}"))?;
+            if out.status.success() {
+                return Ok(format!("Unmounted {}", drive.display_name()));
+            }
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                "Unmount failed".into()
+            } else {
+                err
+            });
+        }
+    }
+    if let Some(mp) = &drive.mount_point {
+        if drive.is_mtp && command_exists("gio") {
+            let out = Command::new("gio")
+                .args(["mount", "-u"])
+                .arg(mp)
+                .output()
+                .map_err(|e| format!("gio unmount failed: {e}"))?;
+            if out.status.success() {
+                return Ok(format!("Unmounted {}", drive.display_name()));
+            }
+        }
+    }
+    Err("No block device associated with this folder".into())
+}
+
+// =========================================================================
+// Photo & Data Transfer Engine (Streaming Chunked Copy + Date Organization)
+// =========================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferFilter {
+    PhotosAndVideos,
+    PhotosOnly,
+    AllFiles,
+}
+
+impl TransferFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            TransferFilter::PhotosAndVideos => "Photos & Videos",
+            TransferFilter::PhotosOnly => "Photos Only",
+            TransferFilter::AllFiles => "All Files",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            TransferFilter::PhotosAndVideos => TransferFilter::PhotosOnly,
+            TransferFilter::PhotosOnly => TransferFilter::AllFiles,
+            TransferFilter::AllFiles => TransferFilter::PhotosAndVideos,
+        }
+    }
+
+    pub fn matches(self, path: &Path) -> bool {
+        match self {
+            TransferFilter::PhotosAndVideos => is_photo_file(path) || is_video_file(path),
+            TransferFilter::PhotosOnly => is_photo_file(path),
+            TransferFilter::AllFiles => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferOrg {
+    ByDate,
+    ByMonth,
+    Flat,
+    PreserveTree,
+}
+
+impl TransferOrg {
+    pub fn label(self) -> &'static str {
+        match self {
+            TransferOrg::ByDate => "By Date (YYYY/YYYY-MM-DD)",
+            TransferOrg::ByMonth => "By Month (YYYY-MM)",
+            TransferOrg::Flat => "Flat (Single Folder)",
+            TransferOrg::PreserveTree => "Preserve Folder Tree",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            TransferOrg::ByDate => TransferOrg::ByMonth,
+            TransferOrg::ByMonth => TransferOrg::Flat,
+            TransferOrg::Flat => TransferOrg::PreserveTree,
+            TransferOrg::PreserveTree => TransferOrg::ByDate,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DuplicatePolicy {
+    SkipSameSize,
+    Rename,
+    Overwrite,
+}
+
+impl DuplicatePolicy {
+    pub fn label(self) -> &'static str {
+        match self {
+            DuplicatePolicy::SkipSameSize => "Skip Existing (Same Size)",
+            DuplicatePolicy::Rename => "Keep Both (_copyN)",
+            DuplicatePolicy::Overwrite => "Overwrite Existing",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            DuplicatePolicy::SkipSameSize => DuplicatePolicy::Rename,
+            DuplicatePolicy::Rename => DuplicatePolicy::Overwrite,
+            DuplicatePolicy::Overwrite => DuplicatePolicy::SkipSameSize,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TransferItem {
+    pub src: PathBuf,
+    pub rel: PathBuf,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TransferProgress {
+    pub job_title: String,
+    pub dest_dir: PathBuf,
+    pub current_file: String,
+    pub files_done: usize,
+    pub files_total: usize,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub skipped: usize,
+    pub speed_bps: f64,
+    pub eta_secs: u64,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TransferScanSummary {
+    pub items: Vec<TransferItem>,
+    pub total_bytes: u64,
+    pub photo_count: usize,
+    pub video_count: usize,
+    pub other_count: usize,
+}
+
+fn collect_transfer_walk(
+    base_root: &Path,
+    cur: &Path,
+    filter: TransferFilter,
+    out: &mut Vec<TransferItem>,
+) {
+    let Ok(rd) = fs::read_dir(cur) else { return };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if filter != TransferFilter::AllFiles && name.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_transfer_walk(base_root, &p, filter, out);
+        } else if meta.is_file() && filter.matches(&p) {
+            let rel = p.strip_prefix(base_root).unwrap_or(&p).to_path_buf();
+            out.push(TransferItem {
+                src: p,
+                rel,
+                size: meta.len(),
+                modified: meta.modified().ok(),
+            });
+        }
+    }
+}
+
+pub fn scan_transfer_sources(sources: &[PathBuf], filter: TransferFilter) -> TransferScanSummary {
+    let mut items = Vec::new();
+    for src in sources {
+        let Ok(meta) = fs::symlink_metadata(src) else { continue };
+        if meta.is_dir() {
+            let base = src.parent().unwrap_or(src);
+            collect_transfer_walk(base, src, filter, &mut items);
+        } else if meta.is_file() && filter.matches(src) {
+            let rel = src
+                .file_name()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| src.clone());
+            items.push(TransferItem {
+                src: src.clone(),
+                rel,
+                size: meta.len(),
+                modified: meta.modified().ok(),
+            });
+        }
+    }
+
+    let mut total_bytes = 0u64;
+    let mut photo_count = 0usize;
+    let mut video_count = 0usize;
+    let mut other_count = 0usize;
+
+    for it in &items {
+        total_bytes = total_bytes.saturating_add(it.size);
+        if is_photo_file(&it.src) {
+            photo_count += 1;
+        } else if is_video_file(&it.src) {
+            video_count += 1;
+        } else {
+            other_count += 1;
+        }
+    }
+
+    TransferScanSummary {
+        items,
+        total_bytes,
+        photo_count,
+        video_count,
+        other_count,
+    }
+}
+
+pub fn resolve_transfer_dest(dest_root: &Path, item: &TransferItem, org: TransferOrg) -> PathBuf {
+    let file_name = item
+        .src
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    match org {
+        TransferOrg::ByDate => {
+            let dt: DateTime<Local> = item.modified.unwrap_or_else(SystemTime::now).into();
+            let year = dt.format("%Y").to_string();
+            let day = dt.format("%Y-%m-%d").to_string();
+            dest_root.join(year).join(day).join(file_name)
+        }
+        TransferOrg::ByMonth => {
+            let dt: DateTime<Local> = item.modified.unwrap_or_else(SystemTime::now).into();
+            let ym = dt.format("%Y-%m").to_string();
+            dest_root.join(ym).join(file_name)
+        }
+        TransferOrg::Flat => dest_root.join(file_name),
+        TransferOrg::PreserveTree => dest_root.join(&item.rel),
+    }
+}
+
+pub fn copy_file_chunked<F>(
+    src: &Path,
+    dst: &Path,
+    cancel: &AtomicBool,
+    mut on_bytes: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64),
+{
+    use std::io::{Read, Write};
+
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut reader = fs::File::open(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    let mut writer = fs::File::create(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    let mut buf = vec![0u8; 1024 * 1024];
+
+    loop {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            drop(writer);
+            let _ = fs::remove_file(dst);
+            return Err("Transfer cancelled".into());
+        }
+        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        if let Err(e) = writer.write_all(&buf[..n]) {
+            drop(writer);
+            let _ = fs::remove_file(dst);
+            return Err(e.to_string());
+        }
+        on_bytes(n as u64);
+    }
+    let _ = writer.sync_data();
+    if let Ok(meta) = fs::metadata(src) {
+        let _ = fs::set_permissions(dst, meta.permissions());
+    }
+    Ok(())
+}
+
+pub fn run_transfer_job<F>(
+    job_title: String,
+    items: Vec<TransferItem>,
+    dest_root: PathBuf,
+    org: TransferOrg,
+    is_move: bool,
+    dup: DuplicatePolicy,
+    cancel: Arc<AtomicBool>,
+    mut on_progress: F,
+) -> Result<(Vec<(PathBuf, PathBuf)>, usize), String>
+where
+    F: FnMut(TransferProgress),
+{
+    let total_files = items.len();
+    let total_bytes: u64 = items.iter().map(|i| i.size).sum();
+    let start = std::time::Instant::now();
+    let mut last_emit = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
+
+    let mut bytes_done = 0u64;
+    let mut skipped = 0usize;
+    let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+
+    let emit = |cb: &mut F,
+                cur_name: &str,
+                files_done: usize,
+                bytes_done: u64,
+                skipped: usize,
+                done: bool| {
+        let elapsed = start.elapsed().as_secs_f64().max(0.05);
+        let speed_bps = bytes_done as f64 / elapsed;
+        let rem = total_bytes.saturating_sub(bytes_done);
+        let eta_secs = if speed_bps > 1024.0 {
+            (rem as f64 / speed_bps).round() as u64
+        } else {
+            0
+        };
+        cb(TransferProgress {
+            job_title: job_title.clone(),
+            dest_dir: dest_root.clone(),
+            current_file: cur_name.to_string(),
+            files_done,
+            files_total: total_files,
+            bytes_done,
+            bytes_total: total_bytes,
+            skipped,
+            speed_bps,
+            eta_secs,
+            done,
+        });
+    };
+
+    for (idx, item) in items.iter().enumerate() {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            emit(&mut on_progress, "", idx, bytes_done, skipped, true);
+            return Err("Transfer cancelled".into());
+        }
+
+        let name = item
+            .src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        let target = resolve_transfer_dest(&dest_root, item, org);
+        if target == item.src {
+            skipped += 1;
+            bytes_done = bytes_done.saturating_add(item.size);
+            continue;
+        }
+
+        let final_dst = if target.exists() {
+            match dup {
+                DuplicatePolicy::SkipSameSize => {
+                    let same_size = fs::metadata(&target)
+                        .map(|m| m.len() == item.size)
+                        .unwrap_or(false);
+                    if same_size {
+                        skipped += 1;
+                        bytes_done = bytes_done.saturating_add(item.size);
+                        if last_emit.elapsed().as_millis() >= 60 {
+                            emit(&mut on_progress, &name, idx + 1, bytes_done, skipped, false);
+                            last_emit = std::time::Instant::now();
+                        }
+                        continue;
+                    }
+                    unique_dest(target)
+                }
+                DuplicatePolicy::Rename => unique_dest(target),
+                DuplicatePolicy::Overwrite => target,
+            }
+        } else {
+            target
+        };
+
+        if let Some(parent) = final_dst.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+
+        if is_move && fs::rename(&item.src, &final_dst).is_ok() {
+            bytes_done = bytes_done.saturating_add(item.size);
+            pairs.push((item.src.clone(), final_dst));
+            if last_emit.elapsed().as_millis() >= 60 {
+                emit(&mut on_progress, &name, idx + 1, bytes_done, skipped, false);
+                last_emit = std::time::Instant::now();
+            }
+            continue;
+        }
+
+        emit(&mut on_progress, &name, idx, bytes_done, skipped, false);
+        last_emit = std::time::Instant::now();
+
+        let res = copy_file_chunked(&item.src, &final_dst, &cancel, |chunk| {
+            bytes_done = bytes_done.saturating_add(chunk);
+            if last_emit.elapsed().as_millis() >= 80 {
+                emit(&mut on_progress, &name, idx, bytes_done, skipped, false);
+                last_emit = std::time::Instant::now();
+            }
+        });
+
+        match res {
+            Ok(_) => {
+                if is_move {
+                    let _ = fs::remove_file(&item.src);
+                }
+                pairs.push((item.src.clone(), final_dst));
+            }
+            Err(e) => {
+                emit(&mut on_progress, &name, idx, bytes_done, skipped, true);
+                return Err(e);
+            }
+        }
+    }
+
+    emit(&mut on_progress, "Completed", total_files, total_bytes, skipped, true);
+    Ok((pairs, skipped))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_lsblk_pairs_with_spaces_and_empties() {
+        let line = r#"NAME="sdb1" PKNAME="sdb" PATH="/dev/sdb1" LABEL="MY USB" SIZE="32000000000" RM="1" HOTPLUG="1" MOUNTPOINT="/run/media/ravi/MY USB" FSTYPE="exfat" TRAN="" MODEL="""#;
+        let map = parse_lsblk_pairs(line);
+        assert_eq!(map.get("NAME").map(String::as_str), Some("sdb1"));
+        assert_eq!(map.get("LABEL").map(String::as_str), Some("MY USB"));
+        assert_eq!(
+            map.get("MOUNTPOINT").map(String::as_str),
+            Some("/run/media/ravi/MY USB")
+        );
+        assert_eq!(map.get("TRAN").map(String::as_str), Some(""));
+    }
+
+    #[test]
+    fn filters_photos_and_videos() {
+        assert!(TransferFilter::PhotosOnly.matches(Path::new("IMG_001.JPG")));
+        assert!(TransferFilter::PhotosOnly.matches(Path::new("shot.CR2")));
+        assert!(!TransferFilter::PhotosOnly.matches(Path::new("clip.mp4")));
+        assert!(TransferFilter::PhotosAndVideos.matches(Path::new("clip.mp4")));
+        assert!(!TransferFilter::PhotosAndVideos.matches(Path::new("notes.txt")));
+        assert!(TransferFilter::AllFiles.matches(Path::new("notes.txt")));
+    }
+
+    #[test]
+    fn transfer_job_copies_and_skips_identical() {
+        let tmp = std::env::temp_dir().join(format!("arkfm_xfer_test_{}", std::process::id()));
+        let src_dir = tmp.join("src");
+        let dst_dir = tmp.join("dst");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&src_dir).unwrap();
+        let img = src_dir.join("photo.jpg");
+        let doc = src_dir.join("readme.txt");
+        fs::write(&img, b"fake-jpeg-bytes").unwrap();
+        fs::write(&doc, b"ignored-in-media-mode").unwrap();
+
+        let scan = scan_transfer_sources(&[src_dir.clone()], TransferFilter::PhotosAndVideos);
+        assert_eq!(scan.photo_count, 1);
+        assert_eq!(scan.video_count, 0);
+        assert_eq!(scan.items.len(), 1);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (pairs, skipped) = run_transfer_job(
+            "test".into(),
+            scan.items.clone(),
+            dst_dir.clone(),
+            TransferOrg::Flat,
+            false,
+            DuplicatePolicy::SkipSameSize,
+            cancel.clone(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(skipped, 0);
+        assert_eq!(fs::read(dst_dir.join("photo.jpg")).unwrap(), b"fake-jpeg-bytes");
+
+        // Second run should skip identical file
+        let (pairs2, skipped2) = run_transfer_job(
+            "test2".into(),
+            scan.items,
+            dst_dir.clone(),
+            TransferOrg::Flat,
+            false,
+            DuplicatePolicy::SkipSameSize,
+            cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(pairs2.len(), 0);
+        assert_eq!(skipped2, 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_gio_mtp_phone_volume() {
+        let sample = r#"
+Drive(1): WD Blue SN5000 500GB
+  Type: GProxyDrive (GProxyVolumeMonitorUDisks2)
+  Volume(0): CPH2603
+    Type: GProxyVolume (GProxyVolumeMonitorMTP)
+    ids:
+     unix-device: '/dev/bus/usb/003/011'
+    activation_root=mtp://OPPO_CPH2603_55MNXCRO9P7PINXS/
+    can_mount=1
+"#;
+        let devs = parse_gio_mtp_volumes(sample, Path::new("/nonexistent_gvfs"));
+        assert_eq!(devs.len(), 1);
+        assert!(devs[0].is_mtp);
+        assert_eq!(devs[0].display_name(), "CPH2603");
+        assert_eq!(
+            devs[0].uri.as_deref(),
+            Some("mtp://OPPO_CPH2603_55MNXCRO9P7PINXS/")
+        );
     }
 }

@@ -55,6 +55,8 @@ fn run_loop(
     while !app.should_quit {
         app.prune_toasts();
         app.tick_slideshow();
+        app.tick_drives();
+        app.tick_dir_watch();
         if let Ok(sz) = terminal.size() {
             app.term_size = (sz.width, sz.height);
         }
