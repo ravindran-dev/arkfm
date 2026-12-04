@@ -32,6 +32,73 @@ pub enum PreviewContent {
     Empty(String),
 }
 
+pub fn mime_from_ext(ext: &str) -> Option<&'static str> {
+    match ext {
+        "mp4" | "m4v" => Some("video/mp4"),
+        "mkv" => Some("video/x-matroska"),
+        "webm" => Some("video/webm"),
+        "avi" => Some("video/x-msvideo"),
+        "mov" => Some("video/quicktime"),
+        "mpg" | "mpeg" => Some("video/mpeg"),
+        "flv" => Some("video/x-flv"),
+        "ts" | "mts" => Some("video/mp2t"),
+        "wmv" => Some("video/x-ms-wmv"),
+        "3gp" => Some("video/3gpp"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "png" => Some("image/png"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "bmp" => Some("image/bmp"),
+        "svg" => Some("image/svg+xml"),
+        "avif" => Some("image/avif"),
+        "tiff" | "tif" => Some("image/tiff"),
+        "jxl" => Some("image/jxl"),
+        "ico" => Some("image/x-icon"),
+        "zip" => Some("application/zip"),
+        "7z" => Some("application/x-7z-compressed"),
+        "tar" => Some("application/x-tar"),
+        "gz" | "tgz" => Some("application/gzip"),
+        "xz" => Some("application/x-xz"),
+        "zst" => Some("application/zstd"),
+        "pdf" => Some("application/pdf"),
+        _ => None,
+    }
+}
+
+pub fn instant_placeholder(entry: &Entry) -> PreviewContent {
+    let title = entry.name.clone();
+    if entry.is_dir {
+        return PreviewContent::Meta {
+            title,
+            lines: vec![
+                "Type: Directory".into(),
+                format!("Modified: {}", entry.formatted_time().trim()),
+                "────────────────────────────────────────".into(),
+                "Loading directory entries...".into(),
+            ],
+        };
+    }
+    let ext = entry.ext.to_lowercase();
+    let mime = mime_from_ext(&ext).unwrap_or("application/octet-stream");
+    let sz = format_bytes(entry.size);
+    let hint = if is_video_file(&entry.path) {
+        "Probing video stream... (Enter to play)"
+    } else if is_image_file(&entry.path) {
+        "Decoding image preview... (Enter to view)"
+    } else {
+        "Loading preview..."
+    };
+    PreviewContent::Meta {
+        title,
+        lines: vec![
+            format!("MIME: {mime}   Size: {sz}"),
+            format!("Modified: {}", entry.formatted_time().trim()),
+            "────────────────────────────────────────".into(),
+            hint.into(),
+        ],
+    }
+}
+
 pub fn load_preview(
     path: &Path,
     show_hidden: bool,
@@ -309,7 +376,14 @@ fn archive_preview(path: &Path, title: String) -> PreviewContent {
 
 fn image_preview(path: &Path, title: String, mode: ImagePreviewMode) -> PreviewContent {
     let size = fs::metadata(path).map(|m| format_bytes(m.len())).unwrap_or_default();
-    let mime = probe_cmd("file", &["-b", "--mime-type"], path).unwrap_or_else(|| "image/*".into());
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let mime = mime_from_ext(&ext)
+        .map(str::to_string)
+        .or_else(|| probe_cmd("file", &["-b", "--mime-type"], path))
+        .unwrap_or_else(|| "image/*".into());
     let dims_px = probe_dimensions(path).unwrap_or((1, 1));
     let dims = if dims_px.0 > 1 {
         format!("{}x{}", dims_px.0, dims_px.1)
@@ -378,13 +452,24 @@ fn image_preview(path: &Path, title: String, mode: ImagePreviewMode) -> PreviewC
 fn video_preview(path: &Path, title: String) -> PreviewContent {
     let mut lines = Vec::new();
     let size = fs::metadata(path).map(|m| format_bytes(m.len())).unwrap_or_default();
-    let mime = probe_cmd("file", &["-b", "--mime-type"], path).unwrap_or_else(|| "video/*".into());
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let mime = mime_from_ext(&ext)
+        .map(str::to_string)
+        .or_else(|| probe_cmd("file", &["-b", "--mime-type"], path))
+        .unwrap_or_else(|| "video/*".into());
     lines.push(format!("MIME: {mime}   Size: {size}"));
 
     if let Ok(o) = Command::new("ffprobe")
         .args([
             "-v",
             "error",
+            "-probesize",
+            "524288",
+            "-analyzeduration",
+            "500000",
             "-show_entries",
             "format=duration,bit_rate:stream=codec_name,width,height,codec_type",
             "-of",

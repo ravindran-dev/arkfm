@@ -214,9 +214,17 @@ fn draw_panes(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
                     theme.fg_secondary
                 };
                 let name = d.display_name();
-                let suffix = if mounted { "" } else { " (unmounted)" };
+                let suffix = if !d.healthy {
+                    " (stale)"
+                } else if mounted {
+                    ""
+                } else {
+                    " (unmounted)"
+                };
                 let txt_st = if active {
                     theme.row_selected()
+                } else if !d.healthy {
+                    Style::default().fg(theme.warn)
                 } else if mounted {
                     Style::default().fg(theme.fg_primary)
                 } else {
@@ -715,6 +723,7 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &mut App, modal: &Modal, theme: &T
                 SettingsTab::Behavior => "Toggle",
                 SettingsTab::Media => "Image & Video",
                 SettingsTab::Sorting => "Sort Options",
+                SettingsTab::Transfer => "Connection, Staging, Commit & Rollback",
                 SettingsTab::Keybindings => "Keybindings",
             };
             let rule = "─".repeat(inner.width.saturating_sub(sec_title.len() as u16 + 4) as usize);
@@ -756,6 +765,17 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &mut App, modal: &Modal, theme: &T
                     ("Directories First".into(), toggle_txt(app.config.sorting.dirs_first), app.config.sorting.dirs_first),
                     ("Case Sensitive".into(), toggle_txt(app.config.sorting.case_sensitive), app.config.sorting.case_sensitive),
                     ("Reverse Order".into(), toggle_txt(app.config.sorting.reverse), app.config.sorting.reverse),
+                ],
+                SettingsTab::Transfer => vec![
+                    ("Verify Size After Copy".into(), toggle_txt(app.config.transfer.verify_after_copy), app.config.transfer.verify_after_copy),
+                    ("Atomic .part Staging".into(), toggle_txt(app.config.transfer.atomic_staging), app.config.transfer.atomic_staging),
+                    ("2-Phase Move Commit".into(), toggle_txt(app.config.transfer.two_phase_move), app.config.transfer.two_phase_move),
+                    ("Auto Rollback on Fail".into(), toggle_txt(app.config.transfer.auto_rollback_on_fail), app.config.transfer.auto_rollback_on_fail),
+                    ("Sync Data on Commit".into(), toggle_txt(app.config.transfer.sync_on_commit), app.config.transfer.sync_on_commit),
+                    ("Pre-flight Free Space".into(), toggle_txt(app.config.transfer.check_free_space), app.config.transfer.check_free_space),
+                    ("Auto-Popup on Connect".into(), toggle_txt(app.config.transfer.auto_popup_on_connect), app.config.transfer.auto_popup_on_connect),
+                    ("I/O & Mount Retries".into(), format!("◀ {} ▶", app.config.transfer.retry_count), true),
+                    ("Mount Timeout".into(), format!("◀ {}s ▶", app.config.transfer.mount_timeout_secs), true),
                 ],
                 SettingsTab::Keybindings => KEYBIND_META
                     .iter()
@@ -1156,7 +1176,13 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &mut App, modal: &Modal, theme: &T
                         let mut mp = d
                             .mount_point
                             .as_ref()
-                            .map(|p| p.display().to_string())
+                            .map(|p| {
+                                if d.healthy {
+                                    p.display().to_string()
+                                } else {
+                                    format!("{} [STALE · Enter to reconnect]", p.display())
+                                }
+                            })
                             .unwrap_or_else(|| "(unmounted · Enter to mount)".into());
                         if mp.chars().count() > mp_w {
                             let skip = mp.chars().count().saturating_sub(mp_w.saturating_sub(1));
@@ -1296,8 +1322,8 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &mut App, modal: &Modal, theme: &T
             );
         }
         Modal::TransferProgress { progress } => {
-            let w = area.width.min(68).max(40);
-            let h = 11u16.min(area.height.saturating_sub(2));
+            let w = area.width.min(72).max(44);
+            let h = 12u16.min(area.height.saturating_sub(2));
             let x = (area.width.saturating_sub(w)) / 2;
             let y = (area.height.saturating_sub(h)) / 2;
             let box_area = Rect::new(x, y, w, h);
@@ -1334,13 +1360,16 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &mut App, modal: &Modal, theme: &T
             };
 
             let lines = vec![
-                Line::from(""),
                 Line::from(vec![
-                    Span::styled(" File: ", Style::default().fg(theme.fg_secondary)),
+                    Span::styled(" Stage: ", Style::default().fg(theme.fg_secondary)),
+                    Span::styled(&progress.phase, Style::default().fg(theme.status_enabled).add_modifier(Modifier::BOLD)),
+                ]),
+                Line::from(vec![
+                    Span::styled(" File:  ", Style::default().fg(theme.fg_secondary)),
                     Span::styled(&progress.current_file, Style::default().fg(theme.fg_primary).add_modifier(Modifier::BOLD)),
                 ]),
                 Line::from(vec![
-                    Span::styled(" Dest: ", Style::default().fg(theme.fg_secondary)),
+                    Span::styled(" Dest:  ", Style::default().fg(theme.fg_secondary)),
                     Span::styled(progress.dest_dir.display().to_string(), Style::default().fg(theme.fg_secondary)),
                 ]),
                 Line::from(""),
@@ -1354,7 +1383,7 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &mut App, modal: &Modal, theme: &T
                 )),
                 Line::from(""),
                 Line::from(Span::styled(
-                    " [b] Run in background    [Esc / c] Cancel transfer",
+                    " [b] Background   [k] Stop & Keep   [Esc/c] Cancel & Rollback",
                     Style::default().fg(theme.fg_secondary),
                 )),
             ];

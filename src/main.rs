@@ -57,6 +57,7 @@ fn run_loop(
         app.tick_slideshow();
         app.tick_drives();
         app.tick_dir_watch();
+        app.tick_preview();
         if let Ok(sz) = terminal.size() {
             app.term_size = (sz.width, sz.height);
         }
@@ -82,7 +83,8 @@ fn run_loop(
             continue;
         }
 
-        if event::poll(Duration::from_millis(50))? {
+        let poll_ms = if app.pending_preview.is_some() { 15 } else { 50 };
+        if event::poll(Duration::from_millis(poll_ms))? {
             match event::read()? {
                 Event::Key(k) => input::handle_key(app, k),
                 Event::Mouse(m) => input::handle_mouse(app, m),

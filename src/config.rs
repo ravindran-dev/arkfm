@@ -155,11 +155,42 @@ impl Default for SortConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct TransferConfig {
+    pub verify_after_copy: bool,
+    pub atomic_staging: bool,
+    pub two_phase_move: bool,
+    pub auto_rollback_on_fail: bool,
+    pub sync_on_commit: bool,
+    pub check_free_space: bool,
+    pub auto_popup_on_connect: bool,
+    pub retry_count: u8,
+    pub mount_timeout_secs: u64,
+}
+
+impl Default for TransferConfig {
+    fn default() -> Self {
+        Self {
+            verify_after_copy: true,
+            atomic_staging: true,
+            two_phase_move: true,
+            auto_rollback_on_fail: true,
+            sync_on_commit: true,
+            check_free_space: true,
+            auto_popup_on_connect: true,
+            retry_count: 2,
+            mount_timeout_secs: 15,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub appearance: AppearanceConfig,
     pub behavior: BehaviorConfig,
     pub media: MediaConfig,
     pub sorting: SortConfig,
+    pub transfer: TransferConfig,
     pub keybindings: BTreeMap<String, String>,
 }
 
@@ -170,6 +201,7 @@ impl Default for Config {
             behavior: BehaviorConfig::default(),
             media: MediaConfig::default(),
             sorting: SortConfig::default(),
+            transfer: TransferConfig::default(),
             keybindings: default_keybindings(),
         }
     }

@@ -728,8 +728,11 @@ fn handle_modal_key(app: &mut App, modal: Modal, ev: KeyEvent) {
                 app.modal = None;
                 app.toast("Transfer running in background (:progress to view)", false);
             }
+            KeyCode::Char('k') => {
+                app.cancel_transfer(false);
+            }
             KeyCode::Esc | KeyCode::Char('c') => {
-                app.cancel_transfer();
+                app.cancel_transfer(true);
             }
             _ => {}
         },

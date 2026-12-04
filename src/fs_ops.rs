@@ -1,16 +1,16 @@
-use crate::config::{SortBy, SortConfig};
+use crate::config::{SortBy, SortConfig, TransferConfig};
 use chrono::{DateTime, Local};
 use std::cmp::Ordering;
 use std::ffi::CString;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -209,6 +209,71 @@ pub fn disk_usage(path: &Path) -> Option<(u64, u64)> {
     let avail = (vfs.f_bavail as u64).saturating_mul(frsize);
     let used = total.saturating_sub(avail);
     Some((used, total))
+}
+
+pub fn available_space(path: &Path) -> Option<u64> {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if p.exists() {
+            let cstr = CString::new(p.as_os_str().as_bytes()).ok()?;
+            let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+            let rc = unsafe { libc::statvfs(cstr.as_ptr(), &mut vfs) };
+            if rc == 0 {
+                return Some((vfs.f_bavail as u64).saturating_mul(vfs.f_frsize as u64));
+            }
+            return None;
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+fn run_cmd_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = out_handle.join().unwrap_or_default();
+                let stderr = err_handle.join().unwrap_or_default();
+                return Ok(Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(format!("Command timed out after {}s", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
 }
 
 pub fn git_status(path: &Path) -> Option<(String, bool)> {
@@ -937,11 +1002,13 @@ pub struct DriveInfo {
     pub label: String,
     pub dev_path: Option<PathBuf>,
     pub pk_dev_path: Option<PathBuf>,
+    pub unix_device: Option<PathBuf>,
     pub mount_point: Option<PathBuf>,
     pub uri: Option<String>,
     pub fstype: String,
     pub size_bytes: u64,
     pub is_mtp: bool,
+    pub healthy: bool,
     pub model: String,
 }
 
@@ -1031,10 +1098,15 @@ pub fn list_removable_drives() -> Vec<DriveInfo> {
     let mut drives = Vec::new();
     let mut seen_mounts: HashSet<PathBuf> = HashSet::new();
 
-    if let Ok(out) = Command::new("lsblk")
-        .args(["-P", "-b", "-o", "NAME,PKNAME,PATH,LABEL,SIZE,RM,HOTPLUG,MOUNTPOINT,FSTYPE,TRAN,MODEL"])
-        .output()
-    {
+    if let Ok(out) = run_cmd_with_timeout(
+        Command::new("lsblk").args([
+            "-P",
+            "-b",
+            "-o",
+            "NAME,PKNAME,PATH,LABEL,SIZE,RM,HOTPLUG,MOUNTPOINT,FSTYPE,TRAN,MODEL",
+        ]),
+        Duration::from_secs(6),
+    ) {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
             let rows: Vec<HashMap<String, String>> = text
@@ -1125,16 +1197,22 @@ pub fn list_removable_drives() -> Vec<DriveInfo> {
                     None
                 };
 
+                let healthy = mount_point
+                    .as_ref()
+                    .map(|p| fs::read_dir(p).is_ok())
+                    .unwrap_or(true);
                 drives.push(DriveInfo {
                     name,
                     label,
                     dev_path: Some(PathBuf::from(path_s)),
                     pk_dev_path,
+                    unix_device: None,
                     mount_point,
                     uri: None,
                     fstype,
                     size_bytes,
                     is_mtp: false,
+                    healthy,
                     model: parent_model,
                 });
             }
@@ -1144,10 +1222,17 @@ pub fn list_removable_drives() -> Vec<DriveInfo> {
     let user = std::env::var("USER").unwrap_or_default();
     let uid = unsafe { libc::getuid() };
     let gvfs_root = PathBuf::from(format!("/run/user/{uid}/gvfs"));
+    let runtime_mtp_root = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")))
+        .join("arkfm-mtp");
 
     // Parse GIO volumes for unmounted/mounted MTP & PTP phones (e.g., Android CPH2603)
     if command_exists("gio") {
-        if let Ok(out) = Command::new("gio").args(["mount", "-li"]).output() {
+        if let Ok(out) = run_cmd_with_timeout(
+            Command::new("gio").args(["mount", "-li"]),
+            Duration::from_secs(6),
+        ) {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
                 for d in parse_gio_mtp_volumes(&text, &gvfs_root) {
@@ -1166,6 +1251,7 @@ pub fn list_removable_drives() -> Vec<DriveInfo> {
         (PathBuf::from("/media"), false),
         (PathBuf::from("/mnt"), false),
         (gvfs_root, true),
+        (runtime_mtp_root, true),
     ];
 
     for (root, is_mtp) in scan_roots {
@@ -1182,17 +1268,24 @@ pub fn list_removable_drives() -> Vec<DriveInfo> {
                 } else {
                     raw_name.clone()
                 };
-                let size_bytes = disk_usage(&p).map(|(_, tot)| tot).unwrap_or(0);
+                let healthy = fs::read_dir(&p).is_ok();
+                let size_bytes = if healthy {
+                    disk_usage(&p).map(|(_, tot)| tot).unwrap_or(0)
+                } else {
+                    0
+                };
                 drives.push(DriveInfo {
                     name: raw_name,
                     label,
                     dev_path: None,
                     pk_dev_path: None,
+                    unix_device: None,
                     mount_point: Some(p),
                     uri: None,
                     fstype: if is_mtp { "mtp".into() } else { "mount".into() },
                     size_bytes,
                     is_mtp,
+                    healthy,
                     model: String::new(),
                 });
             }
@@ -1222,8 +1315,13 @@ fn parse_gio_mtp_volumes(text: &str, gvfs_root: &Path) -> Vec<DriveInfo> {
     let mut cur_name = String::new();
     let mut cur_type = String::new();
     let mut cur_uri: Option<String> = None;
+    let mut cur_unix_dev: Option<PathBuf> = None;
 
-    let flush = |name: &str, typ: &str, uri: &Option<String>, out: &mut Vec<DriveInfo>| {
+    let flush = |name: &str,
+                 typ: &str,
+                 uri: &Option<String>,
+                 unix_dev: &Option<PathBuf>,
+                 out: &mut Vec<DriveInfo>| {
         let Some(u) = uri else { return };
         let is_phone = u.starts_with("mtp://")
             || u.starts_with("gphoto2://")
@@ -1236,11 +1334,19 @@ fn parse_gio_mtp_volumes(text: &str, gvfs_root: &Path) -> Vec<DriveInfo> {
         let mount_point = gvfs_dir_from_uri(u)
             .map(|dir| gvfs_root.join(dir))
             .filter(|p| p.is_dir());
-        let size_bytes = mount_point
+        let healthy = mount_point
             .as_ref()
-            .and_then(|p| disk_usage(p))
-            .map(|(_, tot)| tot)
-            .unwrap_or(0);
+            .map(|p| fs::read_dir(p).is_ok())
+            .unwrap_or(true);
+        let size_bytes = if healthy {
+            mount_point
+                .as_ref()
+                .and_then(|p| disk_usage(p))
+                .map(|(_, tot)| tot)
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let label = if name.trim().is_empty() {
             "Phone".to_string()
         } else {
@@ -1251,11 +1357,13 @@ fn parse_gio_mtp_volumes(text: &str, gvfs_root: &Path) -> Vec<DriveInfo> {
             label,
             dev_path: None,
             pk_dev_path: None,
+            unix_device: unix_dev.clone(),
             mount_point,
             uri: Some(u.clone()),
             fstype: scheme,
             size_bytes,
             is_mtp: true,
+            healthy,
             model: "Phone".into(),
         });
     };
@@ -1263,49 +1371,136 @@ fn parse_gio_mtp_volumes(text: &str, gvfs_root: &Path) -> Vec<DriveInfo> {
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if let Some(rest) = line.strip_prefix("Volume(") {
-            flush(&cur_name, &cur_type, &cur_uri, &mut out);
+            flush(&cur_name, &cur_type, &cur_uri, &cur_unix_dev, &mut out);
             cur_name = rest
                 .split_once("):")
                 .map(|(_, r)| r.trim().to_string())
                 .unwrap_or_default();
             cur_type.clear();
             cur_uri = None;
+            cur_unix_dev = None;
         } else if line.starts_with("Drive(") {
-            flush(&cur_name, &cur_type, &cur_uri, &mut out);
+            flush(&cur_name, &cur_type, &cur_uri, &cur_unix_dev, &mut out);
             cur_name.clear();
             cur_type.clear();
             cur_uri = None;
+            cur_unix_dev = None;
         } else if let Some(t) = line.strip_prefix("Type:") {
             if cur_type.is_empty() {
                 cur_type = t.trim().to_string();
             }
         } else if let Some(u) = line.strip_prefix("activation_root=") {
             cur_uri = Some(u.trim().to_string());
+        } else if let Some(ud) = line.strip_prefix("unix-device:") {
+            let cleaned = ud.trim().trim_matches('\'').trim_matches('"').trim();
+            if !cleaned.is_empty() {
+                cur_unix_dev = Some(PathBuf::from(cleaned));
+            }
         }
     }
-    flush(&cur_name, &cur_type, &cur_uri, &mut out);
+    flush(&cur_name, &cur_type, &cur_uri, &cur_unix_dev, &mut out);
     out
 }
 
-pub fn mount_mtp_drive(uri: &str) -> Result<PathBuf, String> {
-    let out = Command::new("gio")
-        .args(["mount", uri])
-        .output()
-        .map_err(|e| format!("gio mount failed: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            "Phone mount failed — unlock phone and choose 'File Transfer'".into()
-        } else {
-            format!("{err} (unlock phone & choose 'File Transfer')")
-        });
-    }
+fn is_transient_mount_err(err: &str) -> bool {
+    let low = err.to_lowercase();
+    low.contains("busy")
+        || low.contains("libusb")
+        || low.contains("could not open")
+        || low.contains("claim")
+        || low.contains("timed out")
+        || low.contains("temporarily")
+}
+
+pub fn mount_mtp_drive(
+    uri: &str,
+    unix_dev: Option<&Path>,
+    timeout_secs: u64,
+    retries: u8,
+) -> Result<PathBuf, String> {
+    let timeout = Duration::from_secs(timeout_secs.max(5));
     let uid = unsafe { libc::getuid() };
     let gvfs_root = PathBuf::from(format!("/run/user/{uid}/gvfs"));
     let expected = gvfs_dir_from_uri(uri).map(|d| gvfs_root.join(d));
-    for _ in 0..15 {
+
+    // If a stale/broken GVFS mount already sits there, clean it up first.
+    if let Some(ref p) = expected {
+        if p.exists() && fs::read_dir(p).is_err() {
+            let _ = run_cmd_with_timeout(
+                Command::new("gio").args(["mount", "-u", uri]),
+                Duration::from_secs(4),
+            );
+        }
+    }
+
+    let mut last_err = String::new();
+    let attempts = (retries as usize) + 1;
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(500 * attempt as u64));
+        }
+        match run_cmd_with_timeout(Command::new("gio").args(["mount", uri]), timeout) {
+            Ok(out) if out.status.success() => {
+                last_err.clear();
+                break;
+            }
+            Ok(out) => {
+                last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if last_err.to_lowercase().contains("already mounted") {
+                    last_err.clear();
+                    break;
+                }
+                if !is_transient_mount_err(&last_err) {
+                    break;
+                }
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+
+    // Fallback 1: mount by unix-device via `gio mount -d` if URI mount failed
+    if !last_err.is_empty() {
+        if let Some(dev) = unix_dev {
+            if let Ok(out) = run_cmd_with_timeout(
+                Command::new("gio").args(["mount", "-d"]).arg(dev),
+                timeout,
+            ) {
+                if out.status.success() {
+                    last_err.clear();
+                }
+            }
+        }
+    }
+
+    // Fallback 2: simple-mtpfs FUSE mount if available
+    if !last_err.is_empty() && command_exists("simple-mtpfs") {
+        let rt_dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")))
+            .join("arkfm-mtp")
+            .join("phone");
+        let _ = fs::create_dir_all(&rt_dir);
+        if let Ok(out) = run_cmd_with_timeout(
+            Command::new("simple-mtpfs").arg(&rt_dir),
+            timeout,
+        ) {
+            if out.status.success() && fs::read_dir(&rt_dir).is_ok() {
+                return Ok(rt_dir);
+            }
+        }
+    }
+
+    if !last_err.is_empty() {
+        return Err(format!(
+            "{last_err} (unlock phone & select 'File Transfer (MTP)')"
+        ));
+    }
+
+    for _ in 0..20 {
         if let Some(ref p) = expected {
-            if p.is_dir() {
+            if p.is_dir() && fs::read_dir(p).is_ok() {
                 return Ok(p.clone());
             }
         }
@@ -1314,38 +1509,75 @@ pub fn mount_mtp_drive(uri: &str) -> Result<PathBuf, String> {
                 let p = ent.path();
                 if p.is_dir() {
                     let nm = ent.file_name().to_string_lossy().into_owned();
-                    if nm.starts_with("mtp:") || nm.starts_with("gphoto2:") {
+                    if (nm.starts_with("mtp:") || nm.starts_with("gphoto2:"))
+                        && fs::read_dir(&p).is_ok()
+                    {
                         return Ok(p);
                     }
                 }
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(100));
     }
-    Err("Mounted phone, but GVFS folder did not appear in /run/user/gvfs".into())
+    Err("Phone mounted, but storage is inaccessible — unlock screen and allow 'File Transfer'".into())
 }
 
-pub fn mount_drive(dev_path: &Path) -> Result<PathBuf, String> {
-    let out = Command::new("udisksctl")
-        .args(["mount", "--no-user-interaction", "-b"])
-        .arg(dev_path)
-        .output()
-        .map_err(|e| format!("udisksctl failed: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            "Mount failed".into()
+pub fn mount_drive(dev_path: &Path, timeout_secs: u64, retries: u8) -> Result<PathBuf, String> {
+    let timeout = Duration::from_secs(timeout_secs.max(5));
+    let mut last_err = String::new();
+
+    for attempt in 0..=((retries as usize).min(3)) {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(400 * attempt as u64));
+        }
+        if command_exists("udisksctl") {
+            match run_cmd_with_timeout(
+                Command::new("udisksctl")
+                    .args(["mount", "--no-user-interaction", "-b"])
+                    .arg(dev_path),
+                timeout,
+            ) {
+                Ok(out) if out.status.success() => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    if let Some(idx) = stdout.find(" at ") {
+                        let mp = stdout[idx + 4..].trim().trim_end_matches('.');
+                        if !mp.is_empty() {
+                            return Ok(PathBuf::from(mp));
+                        }
+                    }
+                    last_err.clear();
+                    break;
+                }
+                Ok(out) => {
+                    last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    if last_err.to_lowercase().contains("already mounted") {
+                        last_err.clear();
+                        break;
+                    }
+                    if !is_transient_mount_err(&last_err) {
+                        break;
+                    }
+                }
+                Err(e) => last_err = e,
+            }
         } else {
-            err
-        });
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    if let Some(idx) = stdout.find(" at ") {
-        let mp = stdout[idx + 4..].trim().trim_end_matches('.');
-        if !mp.is_empty() {
-            return Ok(PathBuf::from(mp));
+            last_err = "udisksctl not found".into();
+            break;
         }
     }
+
+    // Fallback: gio mount -d <dev_path>
+    if !last_err.is_empty() && command_exists("gio") {
+        if let Ok(out) = run_cmd_with_timeout(
+            Command::new("gio").args(["mount", "-d"]).arg(dev_path),
+            timeout,
+        ) {
+            if out.status.success() {
+                last_err.clear();
+            }
+        }
+    }
+
     for d in list_removable_drives() {
         if d.dev_path.as_deref() == Some(dev_path) {
             if let Some(mp) = d.mount_point {
@@ -1353,33 +1585,73 @@ pub fn mount_drive(dev_path: &Path) -> Result<PathBuf, String> {
             }
         }
     }
-    Err("Mounted drive, but mountpoint was not reported".into())
+    Err(if last_err.is_empty() {
+        "Mounted drive, but mountpoint was not reported".into()
+    } else {
+        last_err
+    })
 }
 
-pub fn unmount_drive(drive: &DriveInfo, power_off: bool) -> Result<String, String> {
+pub fn unmount_drive(drive: &DriveInfo, power_off: bool, timeout_secs: u64) -> Result<String, String> {
+    let timeout = Duration::from_secs(timeout_secs.max(5));
+    // Flush OS dirty writeback buffers before unmounting pendrive/SD storage
+    let _ = run_cmd_with_timeout(&mut Command::new("sync"), Duration::from_secs(10));
+
     if let Some(dev) = &drive.dev_path {
         if drive.mount_point.is_some() {
-            let out = Command::new("udisksctl")
-                .args(["unmount", "--no-user-interaction", "-b"])
-                .arg(dev)
-                .output()
-                .map_err(|e| format!("udisksctl failed: {e}"))?;
-            if !out.status.success() {
-                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                return Err(if err.is_empty() {
-                    "Unmount failed (drive busy?)".into()
+            let mut unmounted = false;
+            let mut last_err = String::new();
+            for attempt in 0..2 {
+                if attempt > 0 {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                if command_exists("udisksctl") {
+                    match run_cmd_with_timeout(
+                        Command::new("udisksctl")
+                            .args(["unmount", "--no-user-interaction", "-b"])
+                            .arg(dev),
+                        timeout,
+                    ) {
+                        Ok(out) if out.status.success() => {
+                            unmounted = true;
+                            break;
+                        }
+                        Ok(out) => {
+                            last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        }
+                        Err(e) => last_err = e,
+                    }
+                }
+            }
+            // Fallback: gio mount -u <mount_point>
+            if !unmounted && command_exists("gio") {
+                if let Some(mp) = &drive.mount_point {
+                    if let Ok(out) = run_cmd_with_timeout(
+                        Command::new("gio").args(["mount", "-u"]).arg(mp),
+                        timeout,
+                    ) {
+                        if out.status.success() {
+                            unmounted = true;
+                        }
+                    }
+                }
+            }
+            if !unmounted {
+                return Err(if last_err.is_empty() {
+                    "Unmount failed (drive busy — close open files/terminals on it)".into()
                 } else {
-                    err
+                    last_err
                 });
             }
         }
         if power_off {
             let target = drive.pk_dev_path.as_deref().unwrap_or(dev.as_path());
-            let po = Command::new("udisksctl")
-                .args(["power-off", "--no-user-interaction", "-b"])
-                .arg(target)
-                .output();
-            if let Ok(res) = po {
+            if let Ok(res) = run_cmd_with_timeout(
+                Command::new("udisksctl")
+                    .args(["power-off", "--no-user-interaction", "-b"])
+                    .arg(target),
+                timeout,
+            ) {
                 if !res.status.success() {
                     let err = String::from_utf8_lossy(&res.stderr).trim().to_string();
                     return Ok(format!(
@@ -1395,34 +1667,43 @@ pub fn unmount_drive(drive: &DriveInfo, power_off: bool) -> Result<String, Strin
     }
     if let Some(uri) = &drive.uri {
         if command_exists("gio") {
-            let out = Command::new("gio")
-                .args(["mount", "-u", uri])
-                .output()
-                .map_err(|e| format!("gio unmount failed: {e}"))?;
-            if out.status.success() {
-                return Ok(format!("Unmounted {}", drive.display_name()));
+            if let Ok(out) = run_cmd_with_timeout(
+                Command::new("gio").args(["mount", "-u", uri]),
+                timeout,
+            ) {
+                if out.status.success() {
+                    return Ok(format!("Unmounted {}", drive.display_name()));
+                }
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if !err.is_empty() {
+                    return Err(err);
+                }
             }
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(if err.is_empty() {
-                "Unmount failed".into()
-            } else {
-                err
-            });
         }
     }
     if let Some(mp) = &drive.mount_point {
         if drive.is_mtp && command_exists("gio") {
-            let out = Command::new("gio")
-                .args(["mount", "-u"])
-                .arg(mp)
-                .output()
-                .map_err(|e| format!("gio unmount failed: {e}"))?;
-            if out.status.success() {
-                return Ok(format!("Unmounted {}", drive.display_name()));
+            if let Ok(out) = run_cmd_with_timeout(
+                Command::new("gio").args(["mount", "-u"]).arg(mp),
+                timeout,
+            ) {
+                if out.status.success() {
+                    return Ok(format!("Unmounted {}", drive.display_name()));
+                }
+            }
+        }
+        if command_exists("fusermount3") {
+            if let Ok(out) = run_cmd_with_timeout(
+                Command::new("fusermount3").args(["-u"]).arg(mp),
+                timeout,
+            ) {
+                if out.status.success() {
+                    return Ok(format!("Unmounted {}", drive.display_name()));
+                }
             }
         }
     }
-    Err("No block device associated with this folder".into())
+    Err("No block device or mount URI associated with this folder".into())
 }
 
 // =========================================================================
@@ -1523,9 +1804,14 @@ pub struct TransferItem {
     pub modified: Option<SystemTime>,
 }
 
+pub const CANCEL_NONE: u8 = 0;
+pub const CANCEL_ROLLBACK: u8 = 1;
+pub const CANCEL_KEEP: u8 = 2;
+
 #[derive(Debug, Clone)]
 pub struct TransferProgress {
     pub job_title: String,
+    pub phase: String,
     pub dest_dir: PathBuf,
     pub current_file: String,
     pub files_done: usize,
@@ -1536,6 +1822,13 @@ pub struct TransferProgress {
     pub speed_bps: f64,
     pub eta_secs: u64,
     pub done: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TransferOutcome {
+    pub pairs: Vec<(PathBuf, PathBuf)>,
+    pub skipped: usize,
+    pub partial_kept: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1647,46 +1940,260 @@ pub fn resolve_transfer_dest(dest_root: &Path, item: &TransferItem, org: Transfe
     }
 }
 
-pub fn copy_file_chunked<F>(
+fn ensure_dir_tracked(dir: &Path, created_dirs: &mut Vec<PathBuf>) -> Result<(), String> {
+    if dir.exists() {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut cur = Some(dir);
+    while let Some(p) = cur {
+        if p.exists() {
+            break;
+        }
+        missing.push(p.to_path_buf());
+        cur = p.parent();
+    }
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    for p in missing.into_iter().rev() {
+        created_dirs.push(p);
+    }
+    Ok(())
+}
+
+fn staging_path_for(dst: &Path) -> PathBuf {
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    let fname = dst
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    parent.join(format!(".{fname}.arkfm.part.{}", std::process::id()))
+}
+
+fn is_gvfs_path(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    s.contains("/gvfs/")
+}
+
+fn stream_copy_raw<F>(
     src: &Path,
     dst: &Path,
-    cancel: &AtomicBool,
+    expected_size: u64,
+    sync_on_commit: bool,
+    verify_size: bool,
+    cancel: &AtomicU8,
+    on_bytes: &mut F,
+) -> Result<u64, String>
+where
+    F: FnMut(u64),
+{
+    use std::io::Write;
+
+    let mut reader = fs::File::open(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    let mut writer = fs::File::create(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut written = 0u64;
+
+    loop {
+        if cancel.load(AtomicOrdering::Relaxed) != CANCEL_NONE {
+            drop(writer);
+            let _ = fs::remove_file(dst);
+            return Err("Transfer cancelled".into());
+        }
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => {
+                drop(writer);
+                let _ = fs::remove_file(dst);
+                return Err(format!("Read error ({}): {e}", src.display()));
+            }
+        };
+        if let Err(e) = writer.write_all(&buf[..n]) {
+            drop(writer);
+            let _ = fs::remove_file(dst);
+            return Err(format!("Write error ({}): {e}", dst.display()));
+        }
+        written = written.saturating_add(n as u64);
+        on_bytes(n as u64);
+    }
+
+    if sync_on_commit {
+        let _ = writer.sync_data();
+    }
+    drop(writer);
+
+    if verify_size {
+        let dst_len = fs::metadata(dst).map(|m| m.len()).unwrap_or(written);
+        if written != expected_size || dst_len != expected_size {
+            let _ = fs::remove_file(dst);
+            return Err(format!(
+                "Verification mismatch for {} (expected {}B, got {}B)",
+                src.display(),
+                expected_size,
+                dst_len
+            ));
+        }
+    }
+    Ok(written)
+}
+
+fn copy_file_once_with_staging<F>(
+    src: &Path,
+    dst: &Path,
+    expected_size: u64,
+    opts: &TransferConfig,
+    cancel: &AtomicU8,
+    on_bytes: &mut F,
+) -> Result<u64, String>
+where
+    F: FnMut(u64),
+{
+    if opts.atomic_staging {
+        let part = staging_path_for(dst);
+        match stream_copy_raw(
+            src,
+            &part,
+            expected_size,
+            opts.sync_on_commit,
+            opts.verify_after_copy,
+            cancel,
+            on_bytes,
+        ) {
+            Ok(written) => {
+                if fs::rename(&part, dst).is_ok() {
+                    if let Ok(meta) = fs::metadata(src) {
+                        let _ = fs::set_permissions(dst, meta.permissions());
+                    }
+                    return Ok(written);
+                }
+                // Fallback if target filesystem (e.g., GVFS/MTP FUSE) forbids rename over existing/hidden part
+                let _ = fs::remove_file(&part);
+            }
+            Err(e) if cancel.load(AtomicOrdering::Relaxed) != CANCEL_NONE => return Err(e),
+            Err(_) => {
+                let _ = fs::remove_file(&part);
+                // Fall through to direct/gio fallback if staging creation failed on FUSE
+            }
+        }
+    }
+
+    // Fallback / non-staged direct copy
+    match stream_copy_raw(
+        src,
+        dst,
+        expected_size,
+        opts.sync_on_commit,
+        opts.verify_after_copy,
+        cancel,
+        on_bytes,
+    ) {
+        Ok(written) => {
+            if let Ok(meta) = fs::metadata(src) {
+                let _ = fs::set_permissions(dst, meta.permissions());
+            }
+            Ok(written)
+        }
+        Err(e) => {
+            if cancel.load(AtomicOrdering::Relaxed) == CANCEL_NONE
+                && (is_gvfs_path(src) || is_gvfs_path(dst))
+                && command_exists("gio")
+            {
+                // Fallback 2: `gio copy` talks directly to gvfsd over D-Bus
+                if let Ok(out) = run_cmd_with_timeout(
+                    Command::new("gio").args(["copy"]).arg(src).arg(dst),
+                    Duration::from_secs(120),
+                ) {
+                    if out.status.success() {
+                        let actual = fs::metadata(dst).map(|m| m.len()).unwrap_or(expected_size);
+                        if !opts.verify_after_copy || actual == expected_size {
+                            on_bytes(actual);
+                            return Ok(actual);
+                        }
+                    }
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
+fn copy_file_reliable<F>(
+    src: &Path,
+    dst: &Path,
+    expected_size: u64,
+    opts: &TransferConfig,
+    cancel: &AtomicU8,
     mut on_bytes: F,
 ) -> Result<(), String>
 where
     F: FnMut(u64),
 {
-    use std::io::{Read, Write};
-
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let mut reader = fs::File::open(src).map_err(|e| format!("{}: {e}", src.display()))?;
-    let mut writer = fs::File::create(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
-    let mut buf = vec![0u8; 1024 * 1024];
-
-    loop {
-        if cancel.load(AtomicOrdering::Relaxed) {
-            drop(writer);
-            let _ = fs::remove_file(dst);
+    let attempts = (opts.retry_count as usize).min(4) + 1;
+    let mut last_err = String::new();
+    for attempt in 0..attempts {
+        if cancel.load(AtomicOrdering::Relaxed) != CANCEL_NONE {
             return Err("Transfer cancelled".into());
         }
-        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(400 * attempt as u64));
         }
-        if let Err(e) = writer.write_all(&buf[..n]) {
-            drop(writer);
-            let _ = fs::remove_file(dst);
-            return Err(e.to_string());
+        let mut attempt_bytes = 0u64;
+        match copy_file_once_with_staging(src, dst, expected_size, opts, cancel, &mut |n| {
+            attempt_bytes += n;
+            on_bytes(n);
+        }) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                last_err = e;
+                if cancel.load(AtomicOrdering::Relaxed) != CANCEL_NONE {
+                    return Err(last_err);
+                }
+                // Non-retryable disk full error: abort immediately so rollback can clean up
+                if last_err.to_lowercase().contains("no space left") {
+                    return Err(last_err);
+                }
+            }
         }
-        on_bytes(n as u64);
     }
-    let _ = writer.sync_data();
-    if let Ok(meta) = fs::metadata(src) {
-        let _ = fs::set_permissions(dst, meta.permissions());
+    Err(last_err)
+}
+
+pub fn rollback_transfer_batch(committed_dsts: &[PathBuf], created_dirs: &[PathBuf]) -> usize {
+    let mut removed = 0usize;
+    for dst in committed_dsts.iter().rev() {
+        if fs::remove_file(dst).is_ok() {
+            removed += 1;
+        }
     }
-    Ok(())
+    for dir in created_dirs.iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
+    removed
+}
+
+fn append_transfer_journal(status: &str, title: &str, dest: &Path, files: usize, bytes: u64, note: &str) {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| ".".into())).join(".local/state")
+        })
+        .join("arkfm");
+    if fs::create_dir_all(&base).is_err() {
+        return;
+    }
+    let log_path = base.join("transfer_history.log");
+    let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
+    let line = format!(
+        "[{ts}] {status:<11} files={files} bytes={} dest=\"{}\" job=\"{}\" {note}\n",
+        format_bytes(bytes),
+        dest.display(),
+        title
+    );
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(log_path) {
+        use std::io::Write;
+        let _ = f.write_all(line.as_bytes());
+    }
 }
 
 pub fn run_transfer_job<F>(
@@ -1696,24 +2203,45 @@ pub fn run_transfer_job<F>(
     org: TransferOrg,
     is_move: bool,
     dup: DuplicatePolicy,
-    cancel: Arc<AtomicBool>,
+    opts: TransferConfig,
+    cancel: Arc<AtomicU8>,
     mut on_progress: F,
-) -> Result<(Vec<(PathBuf, PathBuf)>, usize), String>
+) -> Result<TransferOutcome, String>
 where
     F: FnMut(TransferProgress),
 {
     let total_files = items.len();
     let total_bytes: u64 = items.iter().map(|i| i.size).sum();
-    let start = std::time::Instant::now();
-    let mut last_emit = std::time::Instant::now()
-        .checked_sub(std::time::Duration::from_secs(1))
-        .unwrap_or_else(std::time::Instant::now);
+
+    if opts.check_free_space && total_bytes > 0 {
+        if let Some(avail) = available_space(&dest_root) {
+            if total_bytes > avail {
+                let msg = format!(
+                    "Not enough free space on {}: need {}, available {}",
+                    dest_root.display(),
+                    format_bytes(total_bytes),
+                    format_bytes(avail)
+                );
+                append_transfer_journal("PREFLIGHT", &job_title, &dest_root, total_files, total_bytes, &msg);
+                return Err(msg);
+            }
+        }
+    }
+
+    let start = Instant::now();
+    let mut last_emit = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
 
     let mut bytes_done = 0u64;
     let mut skipped = 0usize;
     let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut committed_dsts: Vec<PathBuf> = Vec::new();
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
+    let mut fast_renamed: Vec<bool> = Vec::new();
 
     let emit = |cb: &mut F,
+                phase: &str,
                 cur_name: &str,
                 files_done: usize,
                 bytes_done: u64,
@@ -1729,6 +2257,7 @@ where
         };
         cb(TransferProgress {
             job_title: job_title.clone(),
+            phase: phase.to_string(),
             dest_dir: dest_root.clone(),
             current_file: cur_name.to_string(),
             files_done,
@@ -1742,10 +2271,46 @@ where
         });
     };
 
+    let phase_label = if is_move && opts.two_phase_move {
+        "Phase 1/2 · Copying & Verifying"
+    } else if opts.verify_after_copy {
+        "Copying & Verifying"
+    } else {
+        "Copying"
+    };
+
     for (idx, item) in items.iter().enumerate() {
-        if cancel.load(AtomicOrdering::Relaxed) {
-            emit(&mut on_progress, "", idx, bytes_done, skipped, true);
-            return Err("Transfer cancelled".into());
+        let c_mode = cancel.load(AtomicOrdering::Relaxed);
+        if c_mode != CANCEL_NONE {
+            if c_mode == CANCEL_ROLLBACK || (is_move && opts.two_phase_move) {
+                emit(&mut on_progress, "Rolling Back...", "", idx, bytes_done, skipped, false);
+                let rolled = rollback_transfer_batch(&committed_dsts, &created_dirs);
+                emit(&mut on_progress, "Rolled Back", "", idx, bytes_done, skipped, true);
+                append_transfer_journal(
+                    "ROLLED_BACK",
+                    &job_title,
+                    &dest_root,
+                    rolled,
+                    bytes_done,
+                    "cancelled with rollback",
+                );
+                return Err(format!("Cancelled & rolled back {rolled} file(s); sources intact"));
+            } else {
+                emit(&mut on_progress, "Stopped (Kept)", "", idx, bytes_done, skipped, true);
+                append_transfer_journal(
+                    "PARTIAL",
+                    &job_title,
+                    &dest_root,
+                    pairs.len(),
+                    bytes_done,
+                    "stopped and kept completed files",
+                );
+                return Ok(TransferOutcome {
+                    pairs,
+                    skipped,
+                    partial_kept: true,
+                });
+            }
         }
 
         let name = item
@@ -1761,6 +2326,7 @@ where
             continue;
         }
 
+        let mut overwriting_existing = false;
         let final_dst = if target.exists() {
             match dup {
                 DuplicatePolicy::SkipSameSize => {
@@ -1771,61 +2337,137 @@ where
                         skipped += 1;
                         bytes_done = bytes_done.saturating_add(item.size);
                         if last_emit.elapsed().as_millis() >= 60 {
-                            emit(&mut on_progress, &name, idx + 1, bytes_done, skipped, false);
-                            last_emit = std::time::Instant::now();
+                            emit(&mut on_progress, phase_label, &name, idx + 1, bytes_done, skipped, false);
+                            last_emit = Instant::now();
                         }
                         continue;
                     }
                     unique_dest(target)
                 }
                 DuplicatePolicy::Rename => unique_dest(target),
-                DuplicatePolicy::Overwrite => target,
+                DuplicatePolicy::Overwrite => {
+                    overwriting_existing = true;
+                    target
+                }
             }
         } else {
             target
         };
 
         if let Some(parent) = final_dst.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            if let Err(e) = ensure_dir_tracked(parent, &mut created_dirs) {
+                if opts.auto_rollback_on_fail || (is_move && opts.two_phase_move) {
+                    let rolled = rollback_transfer_batch(&committed_dsts, &created_dirs);
+                    emit(&mut on_progress, "Rolled Back", &name, idx, bytes_done, skipped, true);
+                    append_transfer_journal("ROLLED_BACK", &job_title, &dest_root, rolled, bytes_done, &e);
+                    return Err(format!("{e} (rolled back {rolled} file(s))"));
+                }
+                emit(&mut on_progress, "Failed", &name, idx, bytes_done, skipped, true);
+                return Err(e);
+            }
         }
 
-        if is_move && fs::rename(&item.src, &final_dst).is_ok() {
+        // Fast atomic same-FS rename ONLY when not using 2-phase move across a multi-file job
+        // (single-file same-FS rename is already atomic).
+        if is_move && (!opts.two_phase_move || total_files == 1) && fs::rename(&item.src, &final_dst).is_ok() {
             bytes_done = bytes_done.saturating_add(item.size);
             pairs.push((item.src.clone(), final_dst));
+            fast_renamed.push(true);
             if last_emit.elapsed().as_millis() >= 60 {
-                emit(&mut on_progress, &name, idx + 1, bytes_done, skipped, false);
-                last_emit = std::time::Instant::now();
+                emit(&mut on_progress, phase_label, &name, idx + 1, bytes_done, skipped, false);
+                last_emit = Instant::now();
             }
             continue;
         }
 
-        emit(&mut on_progress, &name, idx, bytes_done, skipped, false);
-        last_emit = std::time::Instant::now();
+        emit(&mut on_progress, phase_label, &name, idx, bytes_done, skipped, false);
+        last_emit = Instant::now();
 
-        let res = copy_file_chunked(&item.src, &final_dst, &cancel, |chunk| {
+        let res = copy_file_reliable(&item.src, &final_dst, item.size, &opts, &cancel, |chunk| {
             bytes_done = bytes_done.saturating_add(chunk);
             if last_emit.elapsed().as_millis() >= 80 {
-                emit(&mut on_progress, &name, idx, bytes_done, skipped, false);
-                last_emit = std::time::Instant::now();
+                emit(&mut on_progress, phase_label, &name, idx, bytes_done, skipped, false);
+                last_emit = Instant::now();
             }
         });
 
         match res {
             Ok(_) => {
-                if is_move {
-                    let _ = fs::remove_file(&item.src);
+                if !overwriting_existing {
+                    committed_dsts.push(final_dst.clone());
                 }
                 pairs.push((item.src.clone(), final_dst));
+                fast_renamed.push(false);
+                if is_move && !opts.two_phase_move {
+                    let _ = fs::remove_file(&item.src);
+                }
             }
             Err(e) => {
-                emit(&mut on_progress, &name, idx, bytes_done, skipped, true);
+                let c_now = cancel.load(AtomicOrdering::Relaxed);
+                if c_now == CANCEL_KEEP && !(is_move && opts.two_phase_move) {
+                    emit(&mut on_progress, "Stopped (Kept)", &name, idx, bytes_done, skipped, true);
+                    append_transfer_journal(
+                        "PARTIAL",
+                        &job_title,
+                        &dest_root,
+                        pairs.len(),
+                        bytes_done,
+                        "stopped mid-file; partial kept completed",
+                    );
+                    return Ok(TransferOutcome {
+                        pairs,
+                        skipped,
+                        partial_kept: true,
+                    });
+                }
+                if opts.auto_rollback_on_fail || c_now == CANCEL_ROLLBACK || (is_move && opts.two_phase_move) {
+                    emit(&mut on_progress, "Rolling Back...", &name, idx, bytes_done, skipped, false);
+                    let rolled = rollback_transfer_batch(&committed_dsts, &created_dirs);
+                    emit(&mut on_progress, "Rolled Back", &name, idx, bytes_done, skipped, true);
+                    append_transfer_journal("ROLLED_BACK", &job_title, &dest_root, rolled, bytes_done, &e);
+                    return Err(format!("{e} — rolled back {rolled} file(s); sources intact"));
+                }
+                emit(&mut on_progress, "Failed", &name, idx, bytes_done, skipped, true);
+                append_transfer_journal("FAILED", &job_title, &dest_root, pairs.len(), bytes_done, &e);
                 return Err(e);
             }
         }
     }
 
-    emit(&mut on_progress, "Completed", total_files, total_bytes, skipped, true);
-    Ok((pairs, skipped))
+    // Phase 2 Commit for 2-phase Move: only remove sources AFTER 100% of copies verified!
+    if is_move && opts.two_phase_move {
+        emit(
+            &mut on_progress,
+            "Phase 2/2 · Committing Move",
+            "Removing verified sources...",
+            total_files,
+            total_bytes,
+            skipped,
+            false,
+        );
+        for ((src, _dst), was_renamed) in pairs.iter().zip(fast_renamed.iter()) {
+            if !*was_renamed {
+                if let Err(e) = fs::remove_file(src) {
+                    append_transfer_journal(
+                        "WARN",
+                        &job_title,
+                        &dest_root,
+                        pairs.len(),
+                        total_bytes,
+                        &format!("could not delete source {}: {e}", src.display()),
+                    );
+                }
+            }
+        }
+    }
+
+    emit(&mut on_progress, "Committed", "Completed", total_files, total_bytes, skipped, true);
+    append_transfer_journal("COMMITTED", &job_title, &dest_root, pairs.len(), total_bytes, "");
+    Ok(TransferOutcome {
+        pairs,
+        skipped,
+        partial_kept: false,
+    })
 }
 
 #[cfg(test)]
@@ -1872,36 +2514,91 @@ mod tests {
         assert_eq!(scan.video_count, 0);
         assert_eq!(scan.items.len(), 1);
 
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (pairs, skipped) = run_transfer_job(
+        let cancel = Arc::new(AtomicU8::new(CANCEL_NONE));
+        let opts = TransferConfig::default();
+        let out = run_transfer_job(
             "test".into(),
             scan.items.clone(),
             dst_dir.clone(),
             TransferOrg::Flat,
             false,
             DuplicatePolicy::SkipSameSize,
+            opts.clone(),
             cancel.clone(),
             |_| {},
         )
         .unwrap();
-        assert_eq!(pairs.len(), 1);
-        assert_eq!(skipped, 0);
+        assert_eq!(out.pairs.len(), 1);
+        assert_eq!(out.skipped, 0);
         assert_eq!(fs::read(dst_dir.join("photo.jpg")).unwrap(), b"fake-jpeg-bytes");
 
         // Second run should skip identical file
-        let (pairs2, skipped2) = run_transfer_job(
+        let out2 = run_transfer_job(
             "test2".into(),
             scan.items,
             dst_dir.clone(),
             TransferOrg::Flat,
             false,
             DuplicatePolicy::SkipSameSize,
+            opts,
             cancel,
             |_| {},
         )
         .unwrap();
-        assert_eq!(pairs2.len(), 0);
-        assert_eq!(skipped2, 1);
+        assert_eq!(out2.pairs.len(), 0);
+        assert_eq!(out2.skipped, 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn two_phase_move_rolls_back_cleanly_on_error() {
+        let tmp = std::env::temp_dir().join(format!("arkfm_rollback_test_{}", std::process::id()));
+        let src_dir = tmp.join("src");
+        let dst_dir = tmp.join("dst");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let good_file = src_dir.join("a.jpg");
+        fs::write(&good_file, b"valid-photo-data").unwrap();
+
+        let missing_file = src_dir.join("missing.jpg");
+        let items = vec![
+            TransferItem {
+                src: good_file.clone(),
+                rel: PathBuf::from("a.jpg"),
+                size: 16,
+                modified: None,
+            },
+            TransferItem {
+                src: missing_file,
+                rel: PathBuf::from("missing.jpg"),
+                size: 10,
+                modified: None,
+            },
+        ];
+
+        let cancel = Arc::new(AtomicU8::new(CANCEL_NONE));
+        let mut opts = TransferConfig::default();
+        opts.retry_count = 0;
+
+        let res = run_transfer_job(
+            "move-rollback".into(),
+            items,
+            dst_dir.clone(),
+            TransferOrg::Flat,
+            true,
+            DuplicatePolicy::Rename,
+            opts,
+            cancel,
+            |_| {},
+        );
+        assert!(res.is_err());
+        // Source file MUST remain untouched because Phase 1 failed before Phase 2 commit
+        assert!(good_file.exists());
+        // Destination file committed in Phase 1 MUST be rolled back
+        assert!(!dst_dir.join("a.jpg").exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -1925,6 +2622,10 @@ Drive(1): WD Blue SN5000 500GB
         assert_eq!(
             devs[0].uri.as_deref(),
             Some("mtp://OPPO_CPH2603_55MNXCRO9P7PINXS/")
+        );
+        assert_eq!(
+            devs[0].unix_device.as_deref(),
+            Some(Path::new("/dev/bus/usb/003/011"))
         );
     }
 }

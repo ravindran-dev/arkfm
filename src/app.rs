@@ -5,10 +5,10 @@ use crate::fs_ops::{
     mount_mtp_drive, move_paths, open_image, open_terminal, open_xdg, pacman_owner,
     read_dir_sorted, run_transfer_job, scan_transfer_sources, toggle_executable, trash_paths,
     unmount_drive, DriveInfo, DuplicatePolicy, Entry, TransferFilter, TransferItem, TransferOrg,
-    TransferProgress, TransferScanSummary,
+    TransferProgress, TransferScanSummary, CANCEL_KEEP, CANCEL_NONE, CANCEL_ROLLBACK,
 };
 use crate::media::{decode_image_halfblocks, encode_png_bytes, is_kitty, HalfBlockRows, VideoSession};
-use crate::preview::{load_preview, PreviewContent};
+use crate::preview::{instant_placeholder, load_preview, PreviewContent};
 use crate::theme::{Theme, ThemePreset};
 use ratatui::layout::Rect;
 use std::collections::{HashMap, HashSet};
@@ -37,15 +37,17 @@ pub enum SettingsTab {
     Behavior,
     Media,
     Sorting,
+    Transfer,
     Keybindings,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 5] = [
+    pub const ALL: [SettingsTab; 6] = [
         SettingsTab::Appearance,
         SettingsTab::Behavior,
         SettingsTab::Media,
         SettingsTab::Sorting,
+        SettingsTab::Transfer,
         SettingsTab::Keybindings,
     ];
 
@@ -55,6 +57,7 @@ impl SettingsTab {
             SettingsTab::Behavior => "Behavior",
             SettingsTab::Media => "Media",
             SettingsTab::Sorting => "Sorting",
+            SettingsTab::Transfer => "Transfer",
             SettingsTab::Keybindings => "Keybindings",
         }
     }
@@ -189,6 +192,8 @@ pub enum BgEvent {
     },
     PreviewLoaded {
         req_id: u64,
+        path: PathBuf,
+        size: u64,
         content: PreviewContent,
     },
     FuzzyResults {
@@ -272,6 +277,8 @@ pub struct App {
     pub term_size: (u16, u16),
     pub kitty_target: Option<(PathBuf, Vec<u8>, Rect)>,
     pub image_cache: HashMap<PathBuf, ((u32, u32), Vec<u8>)>,
+    pub preview_cache: HashMap<(PathBuf, u64), PreviewContent>,
+    pub pending_preview: Option<(u64, PathBuf, u64, Instant)>,
     pub disk_cache: HashMap<PathBuf, (Vec<crate::fs_ops::DiskEntry>, u64)>,
     pub disk_scan_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub drives: Vec<DriveInfo>,
@@ -283,7 +290,7 @@ pub struct App {
     pub pending_focus_name: Option<String>,
     pub preserve_sel_on_load: bool,
     pub active_transfer: Option<TransferProgress>,
-    pub transfer_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub transfer_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
     pub pending_transfer_draft: Option<Modal>,
     pub video_session: Option<VideoSession>,
     pub tx: Sender<BgEvent>,
@@ -343,6 +350,8 @@ impl App {
             term_size: (120, 40),
             kitty_target: None,
             image_cache: HashMap::new(),
+            preview_cache: HashMap::new(),
+            pending_preview: None,
             disk_cache: HashMap::new(),
             disk_scan_cancel: None,
             drives: Vec::new(),
@@ -474,6 +483,7 @@ impl App {
     pub fn force_refresh(&mut self) {
         self.disk_cache.clear();
         self.image_cache.clear();
+        self.preview_cache.clear();
         self.refresh_drives(true);
         self.reload_dir_opts(true, true);
         self.toast("Refreshed directory & devices", false);
@@ -528,11 +538,20 @@ impl App {
         self.prev_req_id += 1;
         let req_id = self.prev_req_id;
         self.preview_scroll = 0;
-        let Some(entry) = self.current_entry() else {
+        self.pending_preview = None;
+        let Some(entry) = self.current_entry().cloned() else {
             self.preview = PreviewContent::Empty("(empty directory)".to_string());
             return;
         };
         let path = entry.path.clone();
+        let size = entry.size;
+
+        if let Some(cached) = self.preview_cache.get(&(path.clone(), size)) {
+            self.preview = cached.clone();
+            self.prefetch_next_preview();
+            return;
+        }
+
         if is_image_file(&path) && self.config.behavior.image_preview == crate::config::ImagePreviewMode::Chafa {
             if let Some((dims_px, png)) = self.image_cache.get(&path) {
                 let title = entry.name.clone();
@@ -551,6 +570,31 @@ impl App {
                 return;
             }
         }
+
+        // Immediately show in-memory metadata so right pane never lags with stale previous file
+        self.preview = instant_placeholder(&entry);
+        // Debounce slow disk/USB probing (45ms) while user taps rapidly across entries
+        self.pending_preview = Some((req_id, path, size, Instant::now()));
+    }
+
+    pub fn tick_preview(&mut self) {
+        let Some((req_id, _, _, queued_at)) = &self.pending_preview else {
+            return;
+        };
+        if req_id != &self.prev_req_id {
+            self.pending_preview = None;
+            return;
+        }
+        if queued_at.elapsed() < Duration::from_millis(45) {
+            return;
+        }
+        let Some((req_id, path, size, _)) = self.pending_preview.take() else {
+            return;
+        };
+        self.spawn_preview_load(req_id, path, size);
+    }
+
+    fn spawn_preview_load(&self, req_id: u64, path: PathBuf, size: u64) {
         let show_hidden = self.config.appearance.show_hidden;
         let sort = self.config.sorting.clone();
         let img_mode = self.config.behavior.image_preview;
@@ -559,8 +603,32 @@ impl App {
 
         thread::spawn(move || {
             let content = load_preview(&path, show_hidden, &sort, img_mode, &theme);
-            let _ = tx.send(BgEvent::PreviewLoaded { req_id, content });
+            let _ = tx.send(BgEvent::PreviewLoaded {
+                req_id,
+                path,
+                size,
+                content,
+            });
         });
+    }
+
+    fn prefetch_next_preview(&self) {
+        if self.cwd.to_string_lossy().contains("/gvfs/") {
+            return;
+        }
+        for offset in [1isize, -1] {
+            let idx = self.cursor as isize + offset;
+            if idx < 0 || idx as usize >= self.filtered.len() {
+                continue;
+            }
+            let real_i = self.filtered[idx as usize];
+            let ent = &self.entries[real_i];
+            if ent.is_dir || self.preview_cache.contains_key(&(ent.path.clone(), ent.size)) {
+                continue;
+            }
+            self.spawn_preview_load(0, ent.path.clone(), ent.size);
+            break;
+        }
     }
 
     pub fn handle_bg_event(&mut self, ev: BgEvent) {
@@ -608,7 +676,17 @@ impl App {
                     Err(err) => self.toast(err, true),
                 }
             }
-            BgEvent::PreviewLoaded { req_id, content } => {
+            BgEvent::PreviewLoaded {
+                req_id,
+                path,
+                size,
+                content,
+            } => {
+                if self.preview_cache.len() >= 128 {
+                    self.preview_cache.clear();
+                }
+                self.preview_cache.insert((path.clone(), size), content.clone());
+
                 if req_id == self.prev_req_id {
                     if let PreviewContent::Image { png: Some(ref bytes), dims_px, .. } = content {
                         if let Some(cur_path) = self.current_entry().map(|e| e.path.clone()) {
@@ -620,6 +698,7 @@ impl App {
                         }
                     }
                     self.preview = content;
+                    self.prefetch_next_preview();
                 }
             }
             BgEvent::FuzzyResults { query, results } => {
@@ -713,7 +792,7 @@ impl App {
                 } else if let Some(idx) = added_idx {
                     let name = drives[idx].display_name();
                     self.toast(format!("Connected: {name}"), false);
-                    if self.modal.is_none() {
+                    if self.config.transfer.auto_popup_on_connect && self.modal.is_none() {
                         self.modal = Some(Modal::Drives {
                             drives: drives.clone(),
                             cursor: idx,
@@ -817,6 +896,7 @@ impl App {
             }
             BgEvent::RefreshNeeded => {
                 self.disk_cache.clear();
+                self.preview_cache.clear();
                 self.reload_dir_opts(true, true);
                 if let Some(Modal::DiskUsage { root, .. }) = &self.modal {
                     let r = root.clone();
@@ -1251,9 +1331,10 @@ impl App {
         let desc = Self::describe_targets(&sources);
         let dest = self.cwd.clone();
         let tx = self.tx.clone();
-        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(CANCEL_NONE));
         self.transfer_cancel = Some(std::sync::Arc::clone(&cancel));
         let is_move = op == ClipOp::Cut;
+        let opts = self.config.transfer.clone();
         let title = if is_move {
             format!("Moving {desc}")
         } else {
@@ -1261,6 +1342,7 @@ impl App {
         };
         let init_prog = TransferProgress {
             job_title: title.clone(),
+            phase: "Scanning...".into(),
             dest_dir: dest.clone(),
             current_file: "Preparing...".into(),
             files_done: 0,
@@ -1284,6 +1366,7 @@ impl App {
                 };
                 let _ = tx.send(BgEvent::TransferUpdate(TransferProgress {
                     job_title: title,
+                    phase: "Committed".into(),
                     dest_dir: dest,
                     current_file: "Done".into(),
                     files_done: 0,
@@ -1326,19 +1409,26 @@ impl App {
                 TransferOrg::PreserveTree,
                 is_move,
                 DuplicatePolicy::Rename,
+                opts,
                 cancel,
                 |p| {
                     let _ = tx.send(BgEvent::TransferUpdate(p));
                 },
             );
             match res {
-                Ok((pairs, _skipped)) => {
-                    let verb = if is_move { "Moved" } else { "Copied" };
+                Ok(out) => {
+                    let verb = if out.partial_kept {
+                        "Partially kept"
+                    } else if is_move {
+                        "Moved"
+                    } else {
+                        "Copied"
+                    };
                     let undo = if is_move {
-                        UndoOp::Moved { pairs }
+                        UndoOp::Moved { pairs: out.pairs }
                     } else {
                         UndoOp::Created {
-                            paths: pairs.into_iter().map(|(_, dst)| dst).collect(),
+                            paths: out.pairs.into_iter().map(|(_, dst)| dst).collect(),
                         }
                     };
                     let _ = tx.send(BgEvent::PushUndo(undo));
@@ -1397,19 +1487,24 @@ impl App {
 
     fn mount_drive_impl(&mut self, drive: DriveInfo, open_after: bool, open_transfer: bool) {
         let label = drive.display_name();
-        if let Some(mp) = drive.mount_point {
-            if open_transfer {
-                self.open_photo_transfer(Some(vec![mp]), None);
-            } else {
-                self.modal = None;
-                self.change_dir(mp);
+        if let Some(mp) = drive.mount_point.clone() {
+            if drive.healthy {
+                if open_transfer {
+                    self.open_photo_transfer(Some(vec![mp]), None);
+                } else {
+                    self.modal = None;
+                    self.change_dir(mp);
+                }
+                return;
             }
-            return;
         }
         let tx = self.tx.clone();
+        let timeout_secs = self.config.transfer.mount_timeout_secs;
+        let retries = self.config.transfer.retry_count;
         if let Some(uri) = drive.uri {
-            self.toast(format!("Mounting {label} (MTP)..."), false);
-            thread::spawn(move || match mount_mtp_drive(&uri) {
+            let unix_dev = drive.unix_device;
+            self.toast(format!("Connecting {label} (MTP)..."), false);
+            thread::spawn(move || match mount_mtp_drive(&uri, unix_dev.as_deref(), timeout_secs, retries) {
                 Ok(mp) => {
                     let _ = tx.send(BgEvent::DriveMounted {
                         label,
@@ -1429,7 +1524,7 @@ impl App {
             return;
         };
         self.toast(format!("Mounting {label}..."), false);
-        thread::spawn(move || match mount_drive(&dev) {
+        thread::spawn(move || match mount_drive(&dev, timeout_secs, retries) {
             Ok(mp) => {
                 let _ = tx.send(BgEvent::DriveMounted {
                     label,
@@ -1446,7 +1541,13 @@ impl App {
 
     pub fn unmount_drive_entry(&mut self, drive: DriveInfo, power_off: bool) {
         let label = drive.display_name();
+        self.cancel_disk_usage();
         if let Some(mp) = &drive.mount_point {
+            if let Some(prev) = &self.prev_dir {
+                if prev.starts_with(mp) {
+                    self.prev_dir = None;
+                }
+            }
             if self.cwd.starts_with(mp) {
                 let home = std::env::var_os("HOME")
                     .map(PathBuf::from)
@@ -1454,8 +1555,9 @@ impl App {
                 self.change_dir(home);
             }
         }
+        let timeout_secs = self.config.transfer.mount_timeout_secs;
         let tx = self.tx.clone();
-        thread::spawn(move || match unmount_drive(&drive, power_off) {
+        thread::spawn(move || match unmount_drive(&drive, power_off, timeout_secs) {
             Ok(msg) => {
                 let _ = tx.send(BgEvent::ToastMsg { message: msg, is_error: false });
                 let drives = list_removable_drives();
@@ -1580,13 +1682,15 @@ impl App {
         let Some((dest_label, dest_dir)) = dest_candidates.get(dest_idx).cloned() else {
             return;
         };
-        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(CANCEL_NONE));
         self.transfer_cancel = Some(std::sync::Arc::clone(&cancel));
+        let opts = self.config.transfer.clone();
 
         let verb = if is_move { "Moving" } else { "Transferring" };
         let title = format!("{verb} {} files -> {dest_label}", items.len());
         let init_prog = TransferProgress {
             job_title: title.clone(),
+            phase: "Preparing...".into(),
             dest_dir: dest_dir.clone(),
             current_file: "Starting...".into(),
             files_done: 0,
@@ -1603,26 +1707,32 @@ impl App {
 
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let res = run_transfer_job(title, items, dest_dir, org, is_move, dup, cancel, |p| {
+            let res = run_transfer_job(title, items, dest_dir, org, is_move, dup, opts, cancel, |p| {
                 let _ = tx.send(BgEvent::TransferUpdate(p));
             });
             match res {
-                Ok((pairs, skipped)) => {
-                    let transferred = pairs.len();
+                Ok(out) => {
+                    let transferred = out.pairs.len();
                     let undo = if is_move {
-                        UndoOp::Moved { pairs }
+                        UndoOp::Moved { pairs: out.pairs }
                     } else {
                         UndoOp::Created {
-                            paths: pairs.into_iter().map(|(_, dst)| dst).collect(),
+                            paths: out.pairs.into_iter().map(|(_, dst)| dst).collect(),
                         }
                     };
                     let _ = tx.send(BgEvent::PushUndo(undo));
+                    let msg = if out.partial_kept {
+                        format!("Stopped early: kept {transferred} transferred file(s)")
+                    } else if out.skipped > 0 {
+                        format!(
+                            "Committed {transferred} file(s), skipped {} identical",
+                            out.skipped
+                        )
+                    } else {
+                        format!("Committed {transferred} file(s)")
+                    };
                     let _ = tx.send(BgEvent::ToastMsg {
-                        message: if skipped > 0 {
-                            format!("Transferred {transferred} file(s), skipped {skipped} identical")
-                        } else {
-                            format!("Transferred {transferred} file(s)")
-                        },
+                        message: msg,
                         is_error: false,
                     });
                     let _ = tx.send(BgEvent::RefreshNeeded);
@@ -1634,9 +1744,10 @@ impl App {
         });
     }
 
-    pub fn cancel_transfer(&mut self) {
+    pub fn cancel_transfer(&mut self, rollback: bool) {
         if let Some(flag) = self.transfer_cancel.take() {
-            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            let mode = if rollback { CANCEL_ROLLBACK } else { CANCEL_KEEP };
+            flag.store(mode, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -2092,6 +2203,7 @@ impl App {
             SettingsTab::Behavior => 6,
             SettingsTab::Media => 7,
             SettingsTab::Sorting => 4,
+            SettingsTab::Transfer => 9,
             SettingsTab::Keybindings => KEYBIND_META.len(),
         }
     }
@@ -2186,6 +2298,32 @@ impl App {
                 3 => {
                     self.config.sorting.reverse = !self.config.sorting.reverse;
                     self.reload_dir();
+                }
+                _ => {}
+            },
+            SettingsTab::Transfer => match cursor {
+                0 => self.config.transfer.verify_after_copy = !self.config.transfer.verify_after_copy,
+                1 => self.config.transfer.atomic_staging = !self.config.transfer.atomic_staging,
+                2 => self.config.transfer.two_phase_move = !self.config.transfer.two_phase_move,
+                3 => self.config.transfer.auto_rollback_on_fail = !self.config.transfer.auto_rollback_on_fail,
+                4 => self.config.transfer.sync_on_commit = !self.config.transfer.sync_on_commit,
+                5 => self.config.transfer.check_free_space = !self.config.transfer.check_free_space,
+                6 => self.config.transfer.auto_popup_on_connect = !self.config.transfer.auto_popup_on_connect,
+                7 => {
+                    self.config.transfer.retry_count = match self.config.transfer.retry_count {
+                        0 => 1,
+                        1 => 2,
+                        2 => 3,
+                        _ => 0,
+                    };
+                }
+                8 => {
+                    self.config.transfer.mount_timeout_secs = match self.config.transfer.mount_timeout_secs {
+                        10 => 15,
+                        15 => 25,
+                        25 => 45,
+                        _ => 10,
+                    };
                 }
                 _ => {}
             },
