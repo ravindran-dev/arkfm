@@ -51,7 +51,7 @@ fn draw_header(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         .collect();
     let mut acc = PathBuf::from("/");
     let first_bg = if comps.is_empty() { theme.bg_header_bar } else { theme.bg_crumb_1 };
-    spans.push(Span::styled(CHEVRON, Style::default().fg(theme.bg_pill_key).bg(first_bg)));
+    spans.push(Span::styled(CHEVRON, Style::default().fg(theme.bg_selection).bg(first_bg)));
     x += 1;
 
     for (idx, comp) in comps.iter().enumerate() {
@@ -79,7 +79,7 @@ fn draw_header(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
                 label,
                 Style::default()
                     .bg(bg)
-                    .fg(theme.fg_dark_on_pill)
+                    .fg(if is_last { theme.fg_primary } else { theme.fg_secondary })
                     .add_modifier(if is_last { Modifier::BOLD } else { Modifier::empty() }),
             ));
             spans.push(Span::styled(CHEVRON, Style::default().fg(bg).bg(next_bg)));
@@ -90,20 +90,20 @@ fn draw_header(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     let mut right_spans = Vec::new();
     if let Some((branch, dirty)) = &app.git_info {
         let mark = if *dirty { "*" } else { "" };
-        let git_bg = if *dirty { theme.warn } else { theme.badge_git_bg };
+        let git_fg = if *dirty { theme.warn } else { theme.success };
         right_spans.push(Span::styled(
             format!("  {branch}{mark} "),
             Style::default()
-                .bg(git_bg)
-                .fg(theme.fg_dark_on_pill)
+                .bg(theme.bg_keyhint)
+                .fg(git_fg)
                 .add_modifier(Modifier::BOLD),
         ));
     } else if let Some((used, total)) = app.disk_info {
         right_spans.push(Span::styled(
             format!(" 󰋊 {}/{} ", format_bytes(used).trim(), format_bytes(total).trim()),
             Style::default()
-                .bg(theme.badge_git_bg)
-                .fg(theme.fg_dark_on_pill)
+                .bg(theme.bg_keyhint)
+                .fg(theme.fg_secondary)
                 .add_modifier(Modifier::BOLD),
         ));
     }
@@ -508,7 +508,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
             left_spans.push(Span::styled(key_pill, theme.badge_keyhint()));
             left_spans.push(Span::styled(
                 lbl_txt,
-                Style::default().fg(theme.fg_primary).bg(theme.bg_header_bar),
+                Style::default().fg(theme.fg_secondary).bg(theme.bg_header_bar),
             ));
             x += w;
         }
@@ -649,7 +649,7 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &mut App, modal: &Modal, theme: &T
             let box_area = centered_rect(58, 16, area);
             let inner = render_modal_frame(f, box_area, title, false, theme.border_modal, theme);
             let line = Line::from(vec![
-                Span::styled(" > ", Style::default().fg(theme.bg_pill_key)),
+                Span::styled(" > ", Style::default().fg(theme.accent)),
                 Span::styled(format!("{input}█"), Style::default().fg(theme.fg_primary)),
             ]);
             f.render_widget(Paragraph::new(line).style(Style::default().bg(theme.bg_modal)), inner);
@@ -834,7 +834,7 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &mut App, modal: &Modal, theme: &T
                 .map(|(act, cat, desc)| {
                     let k = app.config.key_for(act);
                     ListItem::new(Line::from(vec![
-                        Span::styled(format!("  {k:<10}"), Style::default().fg(theme.bg_pill_key).add_modifier(Modifier::BOLD)),
+                        Span::styled(format!("  {k:<10}"), Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
                         Span::styled(format!("[{cat:<12}] "), Style::default().fg(theme.fg_secondary)),
                         Span::styled(*desc, Style::default().fg(theme.fg_primary)),
                     ]))
@@ -866,12 +866,21 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &mut App, modal: &Modal, theme: &T
             total_size,
             cursor,
             scanning,
+            cached,
         } => {
             let box_area = centered_rect(86, 82, area);
             let status_tag = if *scanning {
-                "Scanning..."
+                let folders = items.iter().filter(|item| item.is_dir).count();
+                if folders > 0 {
+                    let remaining = items.iter().filter(|item| item.scanning).count();
+                    format!("Scanning {}/{} folders done", folders - remaining, folders)
+                } else {
+                    "Scanning…".to_owned()
+                }
+            } else if *cached {
+                "Recent scan · r refresh".to_owned()
             } else {
-                "Sorted by size (largest first)"
+                "Sorted by size (largest first)".to_owned()
             };
             let title = format!("Disk Usage Monitor · {status_tag}");
             let inner = render_modal_frame(f, box_area, &title, false, theme.border_modal, theme);
@@ -886,11 +895,12 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &mut App, modal: &Modal, theme: &T
                 .split(inner);
 
             let total_str = crate::fs_ops::format_bytes(*total_size);
+            let total_label = if *scanning { "Counted so far" } else { "Total" };
             let loc_line = Line::from(vec![
                 Span::styled(" Location: ", Style::default().fg(theme.icon_folder).add_modifier(Modifier::BOLD)),
                 Span::styled(root.display().to_string(), Style::default().fg(theme.fg_primary)),
                 Span::styled(
-                    format!("   Total: {total_str}  ({} items)", items.len()),
+                    format!("   {total_label}: {total_str}  ({} items)", items.len()),
                     Style::default().fg(theme.status_enabled).add_modifier(Modifier::BOLD),
                 ),
             ]);
@@ -1516,7 +1526,7 @@ fn draw_modal(f: &mut Frame, area: Rect, app: &mut App, modal: &Modal, theme: &T
                 fmt_secs(*duration)
             );
             f.render_widget(
-                Paragraph::new(Line::from(Span::styled(bar, Style::default().fg(theme.bg_pill_key)))),
+                Paragraph::new(Line::from(Span::styled(bar, Style::default().fg(theme.accent)))),
                 chunks[1],
             );
 

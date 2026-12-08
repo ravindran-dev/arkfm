@@ -44,7 +44,7 @@ impl ThemePreset {
 
     pub fn from_name(s: &str) -> Option<Self> {
         match s.trim().to_lowercase().as_str() {
-            "graphite-slate" | "slate" => Some(ThemePreset::GraphiteSlate),
+            "graphite-slate" | "slate" | "dmon" | "void" | "dmon-void" => Some(ThemePreset::GraphiteSlate),
             "graphite" => Some(ThemePreset::Graphite),
             "arch" | "arch-blue" | "archblue" => Some(ThemePreset::ArchBlue),
             "catppuccin" | "catppuccin-mocha" | "mocha" => Some(ThemePreset::CatppuccinMocha),
@@ -65,17 +65,17 @@ pub struct Theme {
     pub bg_crumb_2: Color,
     pub bg_selection: Color,
     pub bg_visual_mark: Color,
-    pub bg_pill_key: Color,
+    pub accent: Color,
+    pub bg_keyhint: Color,
     pub border_pane: Color,
     pub border_modal: Color,
     pub divider_subtle: Color,
     pub fg_primary: Color,
     pub fg_secondary: Color,
     pub fg_line_num: Color,
-    pub fg_dark_on_pill: Color,
     pub icon_folder: Color,
     pub icon_selected: Color,
-    pub badge_git_bg: Color,
+    pub success: Color,
     pub status_enabled: Color,
     pub icon_media: Color,
     pub syntax_keyword: Color,
@@ -90,37 +90,38 @@ pub struct Theme {
 }
 
 impl Theme {
+    /// Graphite surfaces with a muted Dmon accent and slate file icons.
     pub fn graphite() -> Self {
         Self {
-            bg_canvas: Color::Rgb(18, 21, 25),       // #121519
-            bg_header_bar: Color::Rgb(22, 26, 31),   // #161A1F
-            bg_modal: Color::Rgb(38, 45, 53),        // #262D35
-            bg_crumb_1: Color::Rgb(157, 180, 196),   // #9DB4C4
-            bg_crumb_2: Color::Rgb(178, 194, 206),   // #B2C2CE
-            bg_selection: Color::Rgb(59, 69, 82),    // #3B4552
-            bg_visual_mark: Color::Rgb(42, 52, 65),
-            bg_pill_key: Color::Rgb(142, 166, 184),  // #8EA6B8
-            border_pane: Color::Rgb(84, 96, 110),    // #54606E
-            border_modal: Color::Rgb(123, 137, 153), // #7B8999
-            divider_subtle: Color::Rgb(50, 58, 68),  // #323A44
-            fg_primary: Color::Rgb(220, 227, 234),   // #DCE3EA
-            fg_secondary: Color::Rgb(154, 165, 177), // #9AA5B1
-            fg_line_num: Color::Rgb(104, 116, 130),  // #687482
-            fg_dark_on_pill: Color::Rgb(18, 21, 25), // #121519
-            icon_folder: Color::Rgb(122, 162, 247),  // #7AA2F7 (Neovim sapphire)
-            icon_selected: Color::Rgb(125, 207, 255),// #7DCFFF (electric sky-cyan)
-            badge_git_bg: Color::Rgb(115, 218, 202), // #73DACA (vibrant mint-teal)
-            status_enabled: Color::Rgb(158, 206, 106), // #9ECE6A
-            icon_media: Color::Rgb(187, 154, 247),     // #BB9AF7 (vibrant lavender)
-            syntax_keyword: Color::Rgb(187, 154, 247), // #BB9AF7 (purple keywords)
-            syntax_string: Color::Rgb(158, 206, 106),  // #9ECE6A (emerald strings)
-            syntax_type: Color::Rgb(224, 175, 104),    // #E0AF68 (warm gold types)
-            syntax_func: Color::Rgb(122, 162, 247),    // #7AA2F7 (sapphire functions)
-            exec_color: Color::Rgb(158, 206, 106),     // #9ECE6A
-            symlink_color: Color::Rgb(125, 207, 255),  // #7DCFFF
-            archive_color: Color::Rgb(224, 175, 104),  // #E0AF68
-            warn: Color::Rgb(255, 158, 100),           // #FF9E64 (peach/orange)
-            error: Color::Rgb(247, 118, 142),          // #F7768E (coral red)
+            bg_canvas: Color::Rgb(9, 11, 14),
+            bg_header_bar: Color::Rgb(16, 20, 25),
+            bg_modal: Color::Rgb(24, 29, 36),
+            bg_crumb_1: Color::Rgb(27, 33, 40),
+            bg_crumb_2: Color::Rgb(34, 41, 49),
+            bg_selection: Color::Rgb(37, 47, 39),
+            bg_visual_mark: Color::Rgb(28, 36, 46),
+            accent: Color::Rgb(179, 198, 141),
+            bg_keyhint: Color::Rgb(31, 38, 45),
+            border_pane: Color::Rgb(50, 58, 67),
+            border_modal: Color::Rgb(104, 121, 84),
+            divider_subtle: Color::Rgb(42, 50, 60),
+            fg_primary: Color::Rgb(226, 232, 238),
+            fg_secondary: Color::Rgb(158, 170, 182),
+            fg_line_num: Color::Rgb(120, 133, 146),
+            icon_folder: Color::Rgb(140, 167, 192),
+            icon_selected: Color::Rgb(191, 211, 155),
+            success: Color::Rgb(144, 181, 159),
+            status_enabled: Color::Rgb(162, 186, 133),
+            icon_media: Color::Rgb(178, 164, 197),
+            syntax_keyword: Color::Rgb(177, 161, 195),
+            syntax_string: Color::Rgb(155, 183, 143),
+            syntax_type: Color::Rgb(201, 177, 134),
+            syntax_func: Color::Rgb(143, 174, 201),
+            exec_color: Color::Rgb(167, 188, 140),
+            symlink_color: Color::Rgb(139, 179, 184),
+            archive_color: Color::Rgb(194, 172, 133),
+            warn: Color::Rgb(210, 179, 129),
+            error: Color::Rgb(226, 149, 151),
         }
     }
 
@@ -131,19 +132,9 @@ impl Theme {
     pub fn from_preset(preset: ThemePreset) -> Self {
         let mut t = Self::graphite_slate();
         match preset {
-            ThemePreset::GraphiteSlate => t,
-            ThemePreset::Graphite => {
-                t.bg_canvas = Color::Rgb(20, 21, 23);
-                t.bg_header_bar = Color::Rgb(27, 29, 32);
-                t.bg_modal = Color::Rgb(36, 39, 44);
-                t.bg_selection = Color::Rgb(46, 51, 58);
-                t.bg_crumb_1 = Color::Rgb(138, 162, 182);
-                t.bg_crumb_2 = Color::Rgb(162, 180, 196);
-                t.bg_pill_key = Color::Rgb(127, 168, 201);
-                t
-            }
+            ThemePreset::GraphiteSlate | ThemePreset::Graphite => t,
             ThemePreset::ArchBlue => {
-                t.bg_pill_key = Color::Rgb(23, 147, 209);
+                t.accent = Color::Rgb(23, 147, 209);
                 t.icon_selected = Color::Rgb(23, 147, 209);
                 t.icon_folder = Color::Rgb(125, 175, 215);
                 t
@@ -153,8 +144,8 @@ impl Theme {
                 t.bg_header_bar = Color::Rgb(24, 24, 37);
                 t.bg_modal = Color::Rgb(49, 50, 68);
                 t.bg_selection = Color::Rgb(69, 71, 90);
-                t.bg_pill_key = Color::Rgb(137, 180, 250);
-                t.badge_git_bg = Color::Rgb(166, 227, 161);
+                t.accent = Color::Rgb(137, 180, 250);
+                t.success = Color::Rgb(166, 227, 161);
                 t
             }
             ThemePreset::Gruvbox => {
@@ -163,8 +154,8 @@ impl Theme {
                 t.bg_modal = Color::Rgb(60, 56, 54);
                 t.bg_selection = Color::Rgb(80, 73, 69);
                 t.fg_primary = Color::Rgb(235, 219, 178);
-                t.bg_pill_key = Color::Rgb(250, 189, 47);
-                t.badge_git_bg = Color::Rgb(184, 187, 38);
+                t.accent = Color::Rgb(250, 189, 47);
+                t.success = Color::Rgb(184, 187, 38);
                 t
             }
             ThemePreset::Nord => {
@@ -172,8 +163,8 @@ impl Theme {
                 t.bg_header_bar = Color::Rgb(36, 41, 51);
                 t.bg_modal = Color::Rgb(59, 66, 82);
                 t.bg_selection = Color::Rgb(67, 76, 94);
-                t.bg_pill_key = Color::Rgb(136, 192, 208);
-                t.badge_git_bg = Color::Rgb(163, 190, 140);
+                t.accent = Color::Rgb(136, 192, 208);
+                t.success = Color::Rgb(163, 190, 140);
                 t
             }
             ThemePreset::Monochrome => {
@@ -181,8 +172,8 @@ impl Theme {
                 t.bg_header_bar = Color::Rgb(24, 24, 26);
                 t.bg_modal = Color::Rgb(38, 38, 42);
                 t.bg_selection = Color::Rgb(54, 54, 58);
-                t.bg_pill_key = Color::Rgb(207, 207, 210);
-                t.badge_git_bg = Color::Rgb(180, 180, 184);
+                t.accent = Color::Rgb(207, 207, 210);
+                t.success = Color::Rgb(180, 180, 184);
                 t
             }
         }
@@ -213,15 +204,15 @@ impl Theme {
 
     pub fn badge_primary(&self) -> Style {
         Style::default()
-            .bg(self.bg_pill_key)
-            .fg(self.fg_dark_on_pill)
+            .bg(self.bg_selection)
+            .fg(self.accent)
             .add_modifier(Modifier::BOLD)
     }
 
     pub fn badge_keyhint(&self) -> Style {
         Style::default()
-            .bg(self.bg_pill_key)
-            .fg(self.fg_dark_on_pill)
+            .bg(self.bg_keyhint)
+            .fg(self.accent)
             .add_modifier(Modifier::BOLD)
     }
 
@@ -254,7 +245,7 @@ impl Theme {
             "js" | "ts" | "jsx" | "tsx" | "vue" | "svelte" => (self.symlink_color, self.fg_primary),
             "json" | "yaml" | "yml" | "css" | "scss" => (self.syntax_keyword, self.fg_primary),
             "sh" | "bash" | "zsh" | "fish" | "ps1" => (self.exec_color, self.exec_color),
-            "md" | "txt" | "org" | "rst" => (self.badge_git_bg, self.fg_primary),
+            "md" | "txt" | "org" | "rst" => (self.success, self.fg_primary),
             "c" | "cpp" | "cc" | "h" | "hpp" | "go" | "java" | "kt" | "kts" => {
                 (self.syntax_func, self.fg_primary)
             }
@@ -264,7 +255,7 @@ impl Theme {
         }
     }
 
-    /// Vibrant Neovim-style accent color per sidebar bookmark.
+    /// Semantic accent color per sidebar bookmark.
     pub fn bookmark_color(&self, label: &str) -> Color {
         match label {
             "Home" => self.icon_folder,

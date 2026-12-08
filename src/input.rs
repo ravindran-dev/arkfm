@@ -174,7 +174,7 @@ pub fn handle_key(app: &mut App, ev: KeyEvent) {
         let state = if app.config.appearance.show_hidden { "shown" } else { "hidden" };
         app.toast(format!("Hidden files: {state}"), false);
     } else if ev.code == KeyCode::Char('u') && ev.modifiers == KeyModifiers::NONE {
-        app.open_disk_usage(app.cwd.clone(), true);
+        app.open_disk_usage(app.cwd.clone(), false);
     } else if ev.code == KeyCode::Char('t') && ev.modifiers == KeyModifiers::NONE {
         app.open_trash_bin();
     } else if ev.code == KeyCode::Char('b') && ev.modifiers == KeyModifiers::NONE {
@@ -359,10 +359,10 @@ fn handle_modal_key(app: &mut App, modal: Modal, ev: KeyEvent) {
             total_size,
             mut cursor,
             scanning,
+            cached,
         } => match ev.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('u') => {
                 app.cancel_disk_usage();
-                app.disk_cache.clear();
                 app.modal = None;
             }
             KeyCode::Down | KeyCode::Char('j') => {
@@ -375,6 +375,7 @@ fn handle_modal_key(app: &mut App, modal: Modal, ev: KeyEvent) {
                     total_size,
                     cursor,
                     scanning,
+                    cached,
                 });
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -385,6 +386,7 @@ fn handle_modal_key(app: &mut App, modal: Modal, ev: KeyEvent) {
                     total_size,
                     cursor,
                     scanning,
+                    cached,
                 });
             }
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {

@@ -1,15 +1,17 @@
 use crate::config::{SortBy, SortConfig, TransferConfig};
 use chrono::{DateTime, Local};
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone)]
@@ -556,12 +558,26 @@ pub fn open_terminal(dir: &Path) -> Result<(), String> {
 }
 
 pub fn open_xdg(path: &Path) -> Result<(), String> {
-    Command::new("xdg-open")
-        .arg(path)
+    let mut cmd = Command::new("xdg-open");
+    cmd.arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+
+    // xdg-open may run the desktop viewer directly. Give that process a new
+    // session so closing ArkFM's controlling terminal can't hang it up.
+    // SAFETY: the post-fork callback only calls setsid and reads errno on failure.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+
+    cmd.spawn()
         .map(|_| ())
         .map_err(|e| format!("xdg-open failed: {e}"))
 }
@@ -735,13 +751,44 @@ struct FolderStats {
     pending: AtomicUsize,
 }
 
+// Keep depth-first work within each folder for locality. Rotate between
+// top-level folders so a large tree cannot monopolize the scanner.
+struct DiskScanQueue {
+    folders: Vec<Vec<(PathBuf, usize)>>,
+    ready: VecDeque<usize>,
+}
+
+impl DiskScanQueue {
+    fn new(roots: impl Iterator<Item = PathBuf>) -> Self {
+        let folders: Vec<_> = roots.map(|root| vec![(root, 0)]).collect();
+        let ready = (0..folders.len()).collect();
+        Self { folders, ready }
+    }
+
+    fn pop(&mut self) -> Option<(usize, PathBuf, usize)> {
+        let index = self.ready.pop_front()?;
+        let (path, depth) = self.folders[index].pop().expect("ready folder has work");
+        if !self.folders[index].is_empty() {
+            self.ready.push_back(index);
+        }
+        Some((index, path, depth))
+    }
+
+    fn push(&mut self, index: usize, children: Vec<(PathBuf, usize)>) {
+        if self.folders[index].is_empty() {
+            self.ready.push_back(index);
+        }
+        self.folders[index].extend(children);
+    }
+}
+
 fn scan_one_dir(
     idx: usize,
     dir: &Path,
     depth: usize,
     root_dev: u64,
     stats: &[FolderStats],
-    queue: &std::sync::Mutex<Vec<(usize, PathBuf, usize)>>,
+    queue: &Mutex<DiskScanQueue>,
     cancel: &AtomicBool,
 ) {
     if cancel.load(AtomicOrdering::Relaxed) {
@@ -761,7 +808,10 @@ fn scan_one_dir(
     let mut local_bytes = 0u64;
     let mut local_files = 0usize;
 
-    for ent in rd.flatten() {
+    for (item, ent) in rd.flatten().enumerate() {
+        if item % 64 == 0 && cancel.load(AtomicOrdering::Relaxed) {
+            break;
+        }
         let Ok(ft) = ent.file_type() else {
             continue;
         };
@@ -777,7 +827,7 @@ fn scan_one_dir(
                     }
                 }
             }
-            subdirs.push((idx, p, depth + 1));
+            subdirs.push((p, depth + 1));
         } else if let Ok(meta) = ent.metadata() {
             local_bytes = local_bytes.saturating_add(meta.len());
             local_files = local_files.saturating_add(1);
@@ -791,16 +841,15 @@ fn scan_one_dir(
         stats[idx].files.fetch_add(local_files, AtomicOrdering::Relaxed);
     }
 
-    if !subdirs.is_empty() {
+    if !subdirs.is_empty() && !cancel.load(AtomicOrdering::Relaxed) {
         stats[idx].pending.fetch_add(subdirs.len(), AtomicOrdering::Relaxed);
-        let mut q = queue.lock().unwrap();
-        q.extend(subdirs);
+        queue.lock().unwrap().push(idx, subdirs);
     }
     stats[idx].pending.fetch_sub(1, AtomicOrdering::Release);
 }
 
-/// Scan direct folders and files in `root` using a work-stealing thread pool
-/// across all subdirectories, streaming sorted snapshots every ~80ms.
+/// Scan direct folders and files in `root`, sharing traversal fairly between
+/// folders and streaming sorted snapshots while the scan is active.
 pub fn scan_disk_usage_stream<F>(root: &Path, cancel: Arc<AtomicBool>, mut on_progress: F)
 where
     F: FnMut(Vec<DiskEntry>, u64, bool),
@@ -818,6 +867,9 @@ where
     let mut file_entries = Vec::new();
     let mut dir_meta: Vec<(String, PathBuf)> = Vec::new();
     for ent in rd.flatten() {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return;
+        }
         let Ok(ft) = ent.file_type() else {
             continue;
         };
@@ -860,12 +912,7 @@ where
         })
         .collect();
 
-    let initial_work: Vec<(usize, PathBuf, usize)> = dir_meta
-        .iter()
-        .enumerate()
-        .map(|(i, (_, p))| (i, p.clone(), 0))
-        .collect();
-    let queue = std::sync::Mutex::new(initial_work);
+    let queue = Mutex::new(DiskScanQueue::new(dir_meta.iter().map(|(_, path)| path.clone())));
 
     let build_snapshot = |stats: &[FolderStats]| -> (Vec<DiskEntry>, u64, bool) {
         let mut list = file_entries.clone();
@@ -898,37 +945,42 @@ where
         .unwrap_or(8);
 
     std::thread::scope(|s| {
+        // The last worker dropping its sender wakes the scanner immediately,
+        // even when a small directory finishes before the next progress tick.
+        let (worker, completion) = mpsc::channel::<()>();
         for _ in 0..workers {
             let queue = &queue;
             let stats = &stats;
             let cancel = &cancel;
-            s.spawn(move || loop {
-                if cancel.load(AtomicOrdering::Relaxed) {
-                    break;
-                }
-                let item = {
-                    let mut q = queue.lock().unwrap();
-                    q.pop()
-                };
-                match item {
-                    Some((idx, dir, depth)) => {
-                        scan_one_dir(idx, &dir, depth, root_dev, stats, queue, cancel);
+            let worker = worker.clone();
+            s.spawn(move || {
+                let _worker = worker;
+                loop {
+                    if cancel.load(AtomicOrdering::Relaxed) {
+                        break;
                     }
-                    None => {
-                        if stats.iter().all(|st| st.pending.load(AtomicOrdering::Acquire) == 0) {
-                            break;
+                    let item = queue.lock().unwrap().pop();
+                    match item {
+                        Some((idx, dir, depth)) => {
+                            scan_one_dir(idx, &dir, depth, root_dev, stats, queue, cancel);
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        None => {
+                            if stats.iter().all(|st| st.pending.load(AtomicOrdering::Acquire) == 0) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
                     }
                 }
             });
         }
+        drop(worker);
 
         loop {
+            let _ = completion.recv_timeout(Duration::from_millis(80));
             if cancel.load(AtomicOrdering::Relaxed) {
                 return;
             }
-            std::thread::sleep(std::time::Duration::from_millis(80));
             let (snap, total, all_done) = build_snapshot(&stats);
             on_progress(snap, total, all_done);
             if all_done {
@@ -2473,6 +2525,45 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_scan_rotates_between_top_level_folders() {
+        let mut queue = DiskScanQueue::new(["large", "small"].into_iter().map(PathBuf::from));
+        assert_eq!(queue.pop(), Some((0, PathBuf::from("large"), 0)));
+        queue.push(0, vec![(PathBuf::from("large/one"), 1), (PathBuf::from("large/two"), 1)]);
+        assert_eq!(queue.pop(), Some((1, PathBuf::from("small"), 0)));
+        queue.push(1, vec![(PathBuf::from("small/one"), 1)]);
+        assert_eq!(queue.pop(), Some((0, PathBuf::from("large/two"), 1)));
+        assert_eq!(queue.pop(), Some((1, PathBuf::from("small/one"), 1)));
+        assert_eq!(queue.pop(), Some((0, PathBuf::from("large/one"), 1)));
+        assert_eq!(queue.pop(), None);
+    }
+
+    #[test]
+    fn disk_scan_reports_exact_nested_totals_without_following_symlinks() {
+        let root = std::env::temp_dir().join(format!("arkfm_disk_scan_{}", std::process::id()));
+        let folder = root.join("folder");
+        fs::create_dir_all(folder.join("nested")).unwrap();
+        fs::write(root.join("at-root"), b"a").unwrap();
+        fs::write(folder.join("first"), b"abc").unwrap();
+        fs::write(folder.join("nested/second"), b"abcd").unwrap();
+        std::os::unix::fs::symlink(folder.join("first"), folder.join("alias")).unwrap();
+
+        let mut result = None;
+        scan_disk_usage_stream(&root, Arc::new(AtomicBool::new(false)), |entries, total, done| {
+            if done {
+                result = Some((entries, total));
+            }
+        });
+        fs::remove_dir_all(&root).unwrap();
+
+        let (entries, total) = result.expect("completed scan");
+        assert_eq!(total, 8);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "folder");
+        assert_eq!(entries[0].file_count, 2);
+        assert_eq!(entries[0].size, 7);
+    }
 
     #[test]
     fn parses_lsblk_pairs_with_spaces_and_empties() {

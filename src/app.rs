@@ -109,6 +109,7 @@ pub enum Modal {
         total_size: u64,
         cursor: usize,
         scanning: bool,
+        cached: bool,
     },
     TrashBin {
         items: Vec<crate::fs_ops::TrashItem>,
@@ -201,6 +202,7 @@ pub enum BgEvent {
         results: Vec<PathBuf>,
     },
     DiskUsageReady {
+        req_id: u64,
         root: PathBuf,
         items: Vec<crate::fs_ops::DiskEntry>,
         total_size: u64,
@@ -279,7 +281,8 @@ pub struct App {
     pub image_cache: HashMap<PathBuf, ((u32, u32), Vec<u8>)>,
     pub preview_cache: HashMap<(PathBuf, u64), PreviewContent>,
     pub pending_preview: Option<(u64, PathBuf, u64, Instant)>,
-    pub disk_cache: HashMap<PathBuf, (Vec<crate::fs_ops::DiskEntry>, u64)>,
+    disk_cache: HashMap<PathBuf, (Vec<crate::fs_ops::DiskEntry>, u64, Instant)>,
+    disk_scan_id: u64,
     pub disk_scan_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub drives: Vec<DriveInfo>,
     pub known_drive_keys: HashSet<String>,
@@ -353,6 +356,7 @@ impl App {
             preview_cache: HashMap::new(),
             pending_preview: None,
             disk_cache: HashMap::new(),
+            disk_scan_id: 0,
             disk_scan_cancel: None,
             drives: Vec::new(),
             known_drive_keys: HashSet::new(),
@@ -497,6 +501,7 @@ impl App {
         if let Some(prev_mt) = self.cwd_mtime {
             if let Ok(cur_mt) = fs::metadata(&self.cwd).and_then(|m| m.modified()) {
                 if cur_mt != prev_mt {
+                    self.disk_cache.remove(&self.cwd);
                     self.reload_dir_opts(true, true);
                 }
             }
@@ -709,32 +714,38 @@ impl App {
                 });
             }
             BgEvent::DiskUsageReady {
+                req_id,
                 root,
                 items,
                 total_size,
                 done,
             } => {
+                if req_id != self.disk_scan_id {
+                    return;
+                }
                 if done {
-                    self.disk_cache.insert(root.clone(), (items.clone(), total_size));
+                    self.disk_scan_cancel = None;
+                    self.disk_cache.insert(root.clone(), (items.clone(), total_size, Instant::now()));
                 }
                 if let Some(Modal::DiskUsage {
                     root: cur_root,
+                    items: previous_items,
                     cursor,
                     ..
                 }) = &self.modal
                 {
                     if *cur_root == root {
-                        let clamped = if items.is_empty() {
-                            0
-                        } else {
-                            (*cursor).min(items.len() - 1)
-                        };
+                        let selected = previous_items.get(*cursor).and_then(|previous| {
+                            items.iter().position(|entry| entry.path == previous.path)
+                        });
+                        let cursor = selected.unwrap_or_else(|| (*cursor).min(items.len().saturating_sub(1)));
                         self.modal = Some(Modal::DiskUsage {
                             root,
                             items,
                             total_size,
-                            cursor: clamped,
+                            cursor,
                             scanning: !done,
+                            cached: false,
                         });
                     }
                 }
@@ -1842,6 +1853,7 @@ impl App {
     }
 
     pub fn cancel_disk_usage(&mut self) {
+        self.disk_scan_id += 1;
         if let Some(flag) = self.disk_scan_cancel.take() {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1849,14 +1861,17 @@ impl App {
 
     pub fn open_disk_usage(&mut self, root: PathBuf, force_rescan: bool) {
         self.cancel_disk_usage();
+        let req_id = self.disk_scan_id;
+        self.disk_cache.retain(|_, (_, _, at)| at.elapsed() < Duration::from_secs(30));
         if !force_rescan {
-            if let Some((items, total_size)) = self.disk_cache.get(&root).cloned() {
+            if let Some((items, total_size, _)) = self.disk_cache.get(&root).cloned() {
                 self.modal = Some(Modal::DiskUsage {
                     root,
                     items,
                     total_size,
                     cursor: 0,
                     scanning: false,
+                    cached: true,
                 });
                 return;
             }
@@ -1869,11 +1884,13 @@ impl App {
             total_size: 0,
             cursor: 0,
             scanning: true,
+            cached: false,
         });
         let tx = self.tx.clone();
         thread::spawn(move || {
             fs_ops::scan_disk_usage_stream(&root, cancel, |items, total_size, done| {
                 let _ = tx.send(BgEvent::DiskUsageReady {
+                    req_id,
                     root: root.clone(),
                     items,
                     total_size,
@@ -1987,7 +2004,7 @@ impl App {
                     }
                 }
             }
-            14 => self.open_disk_usage(cwd, true),
+            14 => self.open_disk_usage(cwd, false),
             15 => self.open_trash_bin(),
             16 => self.open_drives_modal(),
             17 => self.open_photo_transfer(None, None),
@@ -2062,7 +2079,7 @@ impl App {
                 Ok(m) => self.toast(m, false),
                 Err(e) => self.toast(e, true),
             },
-            "du" | "disk" => self.open_disk_usage(self.cwd.clone(), true),
+            "du" | "disk" => self.open_disk_usage(self.cwd.clone(), false),
             "r" | "refresh" | "reload" => self.force_refresh(),
             "drives" | "usb" | "pendrive" => self.open_drives_modal(),
             "transfer" | "photos" | "import" => self.open_photo_transfer(None, None),
