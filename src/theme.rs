@@ -1,9 +1,12 @@
 use ratatui::style::{Color, Modifier, Style};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemePreset {
+    Dmon,
     GraphiteSlate,
     Graphite,
     ArchBlue,
@@ -20,7 +23,8 @@ impl Default for ThemePreset {
 }
 
 impl ThemePreset {
-    pub const ALL: [ThemePreset; 7] = [
+    pub const ALL: [ThemePreset; 8] = [
+        ThemePreset::Dmon,
         ThemePreset::GraphiteSlate,
         ThemePreset::Graphite,
         ThemePreset::ArchBlue,
@@ -32,6 +36,7 @@ impl ThemePreset {
 
     pub fn label(self) -> &'static str {
         match self {
+            ThemePreset::Dmon => "Dmon (system)",
             ThemePreset::GraphiteSlate => "Graphite Slate",
             ThemePreset::Graphite => "Graphite",
             ThemePreset::ArchBlue => "Arch Blue",
@@ -44,7 +49,8 @@ impl ThemePreset {
 
     pub fn from_name(s: &str) -> Option<Self> {
         match s.trim().to_lowercase().as_str() {
-            "graphite-slate" | "slate" | "dmon" | "void" | "dmon-void" => Some(ThemePreset::GraphiteSlate),
+            "dmon" | "system" => Some(ThemePreset::Dmon),
+            "graphite-slate" | "slate" | "void" | "dmon-void" => Some(ThemePreset::GraphiteSlate),
             "graphite" => Some(ThemePreset::Graphite),
             "arch" | "arch-blue" | "archblue" => Some(ThemePreset::ArchBlue),
             "catppuccin" | "catppuccin-mocha" | "mocha" => Some(ThemePreset::CatppuccinMocha),
@@ -58,6 +64,7 @@ impl ThemePreset {
 
 #[derive(Debug, Clone)]
 pub struct Theme {
+    pub pane_backgrounds: Option<[Color; 3]>,
     pub bg_canvas: Color,
     pub bg_header_bar: Color,
     pub bg_modal: Color,
@@ -93,6 +100,7 @@ impl Theme {
     /// Graphite surfaces with a muted Dmon accent and slate file icons.
     pub fn graphite() -> Self {
         Self {
+            pane_backgrounds: None,
             bg_canvas: Color::Rgb(9, 11, 14),
             bg_header_bar: Color::Rgb(16, 20, 25),
             bg_modal: Color::Rgb(24, 29, 36),
@@ -129,10 +137,96 @@ impl Theme {
         Self::graphite()
     }
 
+    pub fn from_dmon(path: &Path) -> Option<Self> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        let colors: HashMap<String, String> = toml::from_str(&raw).ok()?;
+        if colors.get("id").map(String::as_str) == Some("frost") {
+            return Some(Self::frost());
+        }
+        let color = |key| {
+            let hex = colors.get(key)?.strip_prefix('#')?;
+            if hex.len() != 6 {
+                return None;
+            }
+            let rgb = u32::from_str_radix(hex, 16).ok()?;
+            Some(Color::Rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8))
+        };
+        Some(Self {
+            pane_backgrounds: None,
+            bg_canvas: color("bg0")?,
+            bg_header_bar: color("bg1")?,
+            bg_modal: color("surface")?,
+            bg_crumb_1: color("surface")?,
+            bg_crumb_2: color("elevated")?,
+            bg_selection: color("elevated")?,
+            bg_visual_mark: color("surface")?,
+            accent: color("accent")?,
+            bg_keyhint: color("surface")?,
+            border_pane: color("border")?,
+            border_modal: color("accent")?,
+            divider_subtle: color("border")?,
+            fg_primary: color("fg")?,
+            fg_secondary: color("fg2")?,
+            fg_line_num: color("fg3")?,
+            icon_folder: color("info")?,
+            icon_selected: color("accent")?,
+            success: color("success")?,
+            status_enabled: color("success")?,
+            icon_media: color("magenta")?,
+            syntax_keyword: color("magenta")?,
+            syntax_string: color("success")?,
+            syntax_type: color("warning")?,
+            syntax_func: color("info")?,
+            exec_color: color("success")?,
+            symlink_color: color("cyan")?,
+            archive_color: color("warning")?,
+            warn: color("warning")?,
+            error: color("error")?,
+        })
+    }
+
+    fn frost() -> Self {
+        fn gray(level: u8) -> Color {
+            Color::Rgb(level, level, level)
+        }
+        Self {
+            pane_backgrounds: Some([gray(0xF0), gray(0xFC), gray(0xF5)]),
+            bg_canvas: gray(0xE4),
+            bg_header_bar: gray(0xE8),
+            bg_modal: gray(0xFA),
+            bg_crumb_1: gray(0xF6),
+            bg_crumb_2: gray(0xDD),
+            bg_selection: gray(0xD6),
+            bg_visual_mark: gray(0xE7),
+            accent: gray(0x1A),
+            bg_keyhint: gray(0xD6),
+            border_pane: gray(0x7A),
+            border_modal: gray(0x30),
+            divider_subtle: gray(0xA0),
+            fg_primary: gray(0x14),
+            fg_secondary: gray(0x40),
+            fg_line_num: gray(0x53),
+            icon_folder: gray(0x31),
+            icon_selected: gray(0x1A),
+            success: gray(0x36),
+            status_enabled: gray(0x36),
+            icon_media: gray(0x48),
+            syntax_keyword: gray(0x23),
+            syntax_string: gray(0x49),
+            syntax_type: gray(0x34),
+            syntax_func: gray(0x33),
+            exec_color: gray(0x36),
+            symlink_color: gray(0x45),
+            archive_color: gray(0x4D),
+            warn: gray(0x34),
+            error: gray(0x1F),
+        }
+    }
+
     pub fn from_preset(preset: ThemePreset) -> Self {
         let mut t = Self::graphite_slate();
         match preset {
-            ThemePreset::GraphiteSlate | ThemePreset::Graphite => t,
+            ThemePreset::Dmon | ThemePreset::GraphiteSlate | ThemePreset::Graphite => t,
             ThemePreset::ArchBlue => {
                 t.accent = Color::Rgb(23, 147, 209);
                 t.icon_selected = Color::Rgb(23, 147, 209);
@@ -200,6 +294,17 @@ impl Theme {
             .bg(self.bg_selection)
             .fg(self.fg_primary)
             .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn brand_style(&self) -> Style {
+        if let Some(panes) = self.pane_backgrounds {
+            Style::default()
+                .bg(self.accent)
+                .fg(panes[1])
+                .add_modifier(Modifier::BOLD)
+        } else {
+            self.badge_primary()
+        }
     }
 
     pub fn badge_primary(&self) -> Style {

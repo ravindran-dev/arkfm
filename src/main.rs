@@ -14,8 +14,9 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
+use ratatui::style::Color;
 use ratatui::Terminal;
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc;
@@ -52,11 +53,13 @@ fn run_loop(
     rx: &mpsc::Receiver<BgEvent>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut last_kitty: Option<(PathBuf, ratatui::layout::Rect)> = None;
+    let mut transparency = FrostTransparency::default();
     while !app.should_quit {
         app.prune_toasts();
         app.tick_slideshow();
         app.tick_drives();
         app.tick_dir_watch();
+        app.tick_theme();
         app.tick_preview();
         if let Ok(sz) = terminal.size() {
             app.term_size = (sz.width, sz.height);
@@ -65,6 +68,7 @@ fn run_loop(
             app.handle_bg_event(bg);
         }
 
+        transparency.update(Some(&app.theme()))?;
         terminal.draw(|f| ui::draw(f, app))?;
 
         let next_key = app.kitty_target.as_ref().map(|(p, _, r)| (p.clone(), *r));
@@ -79,6 +83,7 @@ fn run_loop(
         }
 
         if let Some(ext) = app.pending_external.take() {
+            transparency.update(None)?;
             run_external(terminal, ext, app)?;
             continue;
         }
@@ -93,6 +98,56 @@ fn run_loop(
         }
     }
     Ok(())
+}
+
+/// Kitty applies opacity to the pane backgrounds without fading the text.
+#[derive(Default)]
+struct FrostTransparency {
+    active: bool,
+}
+
+impl FrostTransparency {
+    fn update(&mut self, theme: Option<&theme::Theme>) -> io::Result<()> {
+        let pane_backgrounds = theme.and_then(|theme| theme.pane_backgrounds.map(|panes| (theme, panes)));
+        if let Some((theme, [places, files, preview])) = pane_backgrounds {
+            if self.active || std::env::var_os("KITTY_WINDOW_ID").is_none() {
+                return Ok(());
+            }
+            let mut sequence = String::from("\x1b]30001\x1b\\\x1b]21");
+            let backgrounds = [
+                (theme.bg_canvas, "0.80"),
+                (places, "0.82"),
+                (files, "0.78"),
+                (preview, "0.80"),
+                (theme.bg_header_bar, "0.88"),
+            ];
+            for (index, (color, opacity)) in backgrounds.into_iter().enumerate() {
+                if let Color::Rgb(r, g, b) = color {
+                    sequence.push_str(&format!(
+                        ";transparent_background_color{}=#{r:02x}{g:02x}{b:02x}@{opacity}",
+                        index + 1
+                    ));
+                }
+            }
+            sequence.push_str("\x1b\\");
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(sequence.as_bytes())?;
+            self.active = true;
+            stdout.flush()?;
+        } else if self.active {
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(b"\x1b]30101\x1b\\")?;
+            self.active = false;
+            stdout.flush()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for FrostTransparency {
+    fn drop(&mut self) {
+        let _ = self.update(None);
+    }
 }
 
 fn run_external(

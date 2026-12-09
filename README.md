@@ -116,6 +116,7 @@ install -Dm755 target/release/arkfm ~/.local/bin/arkfm
 
 Configuration is automatically created and persisted at `~/.config/arkfm/config.toml`. You can switch presets live inside Settings (`F2`) or via `:theme <name>`:
 
+- `dmon` follows the active Dmon theme while ArkFM is open. Frost uses high-contrast grayscale panes with Kitty transparency.
 - `graphite-slate` *(default — `#121519` obsidian canvas with Neovim-vibrant semantic colors)*
 - `graphite` · `arch-blue` · `catppuccin-mocha` · `gruvbox` · `nord` · `monochrome`
 

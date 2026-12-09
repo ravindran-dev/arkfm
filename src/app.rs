@@ -248,6 +248,10 @@ pub struct Hitboxes {
 
 pub struct App {
     pub config: Config,
+    dmon_palette: PathBuf,
+    dmon_theme_mtime: Option<std::time::SystemTime>,
+    dmon_theme: Option<Theme>,
+    last_theme_check: Instant,
     pub cwd: PathBuf,
     pub prev_dir: Option<PathBuf>,
     pub left_entries: Vec<Entry>,
@@ -320,8 +324,19 @@ impl App {
         bookmarks.push(("/etc".into(), PathBuf::from("/etc")));
         bookmarks.push(("/mnt".into(), PathBuf::from("/mnt")));
 
+        let dmon_palette = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"))
+            .join("dmon/theme/arkfm.toml");
+        let dmon_theme_mtime = fs::metadata(&dmon_palette).and_then(|meta| meta.modified()).ok();
+        let dmon_theme = Theme::from_dmon(&dmon_palette);
         let mut app = Self {
             config,
+            dmon_palette,
+            dmon_theme_mtime,
+            dmon_theme,
+            last_theme_check: Instant::now(),
             cwd: start_dir,
             prev_dir: None,
             left_entries: Vec::new(),
@@ -378,7 +393,32 @@ impl App {
     }
 
     pub fn theme(&self) -> Theme {
+        if self.config.appearance.theme == ThemePreset::Dmon {
+            if let Some(theme) = &self.dmon_theme {
+                return theme.clone();
+            }
+        }
         Theme::from_preset(self.config.appearance.theme)
+    }
+
+    pub fn tick_theme(&mut self) {
+        if self.config.appearance.theme != ThemePreset::Dmon
+            || self.last_theme_check.elapsed() < Duration::from_millis(500)
+        {
+            return;
+        }
+        self.last_theme_check = Instant::now();
+        let modified = fs::metadata(&self.dmon_palette).and_then(|meta| meta.modified()).ok();
+        if modified != self.dmon_theme_mtime {
+            if let Some(theme) = Theme::from_dmon(&self.dmon_palette) {
+                self.dmon_theme = Some(theme);
+                self.dmon_theme_mtime = modified;
+                self.preview_cache.clear();
+                let scroll = self.preview_scroll;
+                self.request_preview();
+                self.preview_scroll = scroll;
+            }
+        }
     }
 
     pub fn toast(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -2050,7 +2090,7 @@ impl App {
                     self.request_preview();
                     self.toast(format!("Theme: {}", t.label()), false);
                 } else {
-                    self.toast("Themes: graphite, arch, catppuccin, gruvbox, nord, mono", true);
+                    self.toast("Themes: dmon, graphite, arch, catppuccin, gruvbox, nord, mono", true);
                 }
             }
             "sort" => {

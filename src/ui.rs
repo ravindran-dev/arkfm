@@ -41,7 +41,8 @@ fn draw_header(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
 
     // Brand pill: >_ ARKFM
     let brand = " >_ ARKFM ";
-    spans.push(Span::styled(brand, theme.badge_primary()));
+    let brand_style = theme.brand_style();
+    spans.push(Span::styled(brand, brand_style));
     x += brand.chars().count() as u16;
 
     let comps: Vec<String> = app
@@ -51,7 +52,7 @@ fn draw_header(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         .collect();
     let mut acc = PathBuf::from("/");
     let first_bg = if comps.is_empty() { theme.bg_header_bar } else { theme.bg_crumb_1 };
-    spans.push(Span::styled(CHEVRON, Style::default().fg(theme.bg_selection).bg(first_bg)));
+    spans.push(Span::styled(CHEVRON, Style::default().fg(brand_style.bg.unwrap_or(theme.bg_selection)).bg(first_bg)));
     x += 1;
 
     for (idx, comp) in comps.iter().enumerate() {
@@ -143,6 +144,8 @@ fn draw_panes(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         Borders::NONE
     };
     let btype = BorderType::Rounded;
+    let [places_bg, files_bg, preview_bg] = theme.pane_backgrounds.unwrap_or([theme.bg_canvas; 3]);
+    let frost = theme.pane_backgrounds.is_some();
 
     // 1. Left Pane: Places (Bookmarks) or Parent — clean uninterrupted border
     let left_block = Block::default()
@@ -150,7 +153,12 @@ fn draw_panes(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         .border_type(btype)
         .padding(Padding::horizontal(1))
         .border_style(theme.pane_border(app.focused == Pane::Left))
-        .style(theme.base_style());
+        .style(theme.base_style().bg(places_bg));
+    let left_block = if frost && app.config.appearance.show_borders {
+        left_block.title(Span::styled(" Places ", Style::default().fg(theme.accent)))
+    } else {
+        left_block
+    };
 
     let nerd = app.config.appearance.nerd_icons;
     let left_items: Vec<ListItem> = if app.left_show_bookmarks {
@@ -264,7 +272,12 @@ fn draw_panes(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         .border_type(btype)
         .padding(Padding::horizontal(1))
         .border_style(theme.pane_border(app.focused == Pane::Center))
-        .style(theme.base_style());
+        .style(theme.base_style().bg(files_bg));
+    let center_block = if frost && app.config.appearance.show_borders {
+        center_block.title(Span::styled(" Files ", Style::default().fg(theme.accent)))
+    } else {
+        center_block
+    };
 
     let inner_h = cols[1].height.saturating_sub(if app.config.appearance.show_borders { 2 } else { 0 }) as usize;
     if inner_h > 0 {
@@ -288,7 +301,15 @@ fn draw_panes(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
             let is_cur = vis_i == app.cursor;
             let is_sel = app.selected.contains(&e.path);
 
-            let mark = if is_sel { "● " } else { "" };
+            let mark = if is_sel {
+                "● "
+            } else if frost && is_cur {
+                "▎ "
+            } else if frost {
+                "  "
+            } else {
+                ""
+            };
             let mut meta = String::new();
             if beh.show_permissions {
                 meta.push_str(&format!("{} ", e.perms_str));
@@ -327,11 +348,12 @@ fn draw_panes(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
             } else if is_sel {
                 theme.bg_visual_mark
             } else {
-                theme.bg_canvas
+                files_bg
             };
 
             let line = Line::from(vec![
-                Span::styled(icon_part, Style::default().fg(icon_fg).bg(bg)),
+                Span::styled(mark, Style::default().fg(if frost { theme.accent } else { icon_fg }).bg(bg)),
+                Span::styled(e.icon(nerd), Style::default().fg(icon_fg).bg(bg)),
                 Span::styled(
                     name_part,
                     Style::default()
@@ -340,7 +362,7 @@ fn draw_panes(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
                         .add_modifier(if is_cur || e.is_dir { Modifier::BOLD } else { Modifier::empty() }),
                 ),
                 Span::styled(" ".repeat(pad), Style::default().bg(bg)),
-                Span::styled(meta, Style::default().fg(theme.fg_secondary).bg(bg)),
+                Span::styled(meta, Style::default().fg(theme.fg_secondary).bg(bg).remove_modifier(Modifier::BOLD)),
             ]);
             ListItem::new(line)
         })
@@ -352,7 +374,12 @@ fn draw_panes(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         .borders(borders)
         .border_type(btype)
         .border_style(theme.pane_border(app.focused == Pane::Right))
-        .style(theme.base_style());
+        .style(theme.base_style().bg(preview_bg));
+    let right_block = if frost && app.config.appearance.show_borders {
+        right_block.title(Span::styled(" Preview ", Style::default().fg(theme.accent)))
+    } else {
+        right_block
+    };
     let right_inner = right_block.inner(cols[2]);
     f.render_widget(right_block, cols[2]);
 
